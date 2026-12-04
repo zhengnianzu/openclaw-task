@@ -388,9 +388,14 @@ class OpenclawLocalAgent:
         return [row for row in rows if row.get("type") == "message"]
 
     def _build_prompt(self, query: str) -> str:
-        config = self._client._configs[self.agent_name]
-        if not self._initialized and config.system_prompt:
-            return f"任务约束：\n{config.system_prompt}\n\n{query}"
+        config = self._client._configs.get(self.agent_name)
+        system_prompt = getattr(config, "system_prompt", None)
+        if system_prompt:
+            logger.warning(
+                "Agent '%s' 在 task.json 中内联了 system_prompt（%d 字符）；"
+                "系统提示词建议写到 md 文件",
+                self.agent_name, len(system_prompt),
+            )
         return query
 
     def _snapshot_history_ids(self) -> Optional[Set[str]]:

@@ -440,6 +440,7 @@ class TaichuAgent:
         config_arg = str(cfg_override) if cfg_override else paths.cli_config()
         command = self._launch_prefix() + [
             "--config", config_arg,
+            "--assistant-stream-idle-timeout-ms", "3600000",
             "--user-data-root", paths.cli_user_root(),
             "--no-color",
         ]
@@ -639,6 +640,32 @@ class TaichuClient:
                 f"找不到可执行的 taichu-cli: {cli}（用 TAICHU_CLI 指定绝对路径）"
             )
         self.paths = replace(self.paths, cli=resolved)
+        manifest_path = Path(r"C:\tools\tools.json" if _IS_WINDOWS else "/tools/tools.json")
+        if os.environ.get("IMAGE_READING") == "on":
+            try:
+                json.loads(manifest_path.read_text(encoding="utf-8"))["tools"]
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                raise TaichuHarnessError(
+                    f"IMAGE_READING=on，但工具清单不可读: {manifest_path}"
+                ) from error
+            # 工具声明里的 executable 由 CLI 相对**清单所在目录**解析（绝对/越界
+            # 路径会被拒）。工具本体与 /tools/tools.json 同目录，因此开启时
+            # tool_manifest 直接指向它——只把声明复制到 configs/ 而不带可执行
+            # 文件，CLI 启动校验会失败（exit=9 EVIDENCE_UNAVAILABLE）。
+            output_manifest = manifest_path
+        else:
+            output_manifest = self.paths.config_file.parent / "tools.json"
+            output_manifest.write_text(
+                json.dumps({"version": 1, "tools": []}) + "\n", encoding="utf-8")
+        # 主配置 + per-agent 配置统一注入 tool_manifest：主配置 .taichu.json 不匹配
+        # .taichu.*.json glob，而 main agent 常无 per-agent 配置，此时 CLI 以主配置
+        # 启动——漏注会导致 IMAGE_READING=on 但工具一个都不装载（path_count=0）。
+        for config_path in [self.paths.config_file,
+                            *self.paths.config_file.parent.glob(".taichu.*.json")]:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config["tool_manifest"] = str(output_manifest)
+            config_path.write_text(
+                json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def execution_lock(self) -> asyncio.Lock:
         """所有 Agent 共用同一个 user-data-root（history/interaction 同库），串行执行。"""
