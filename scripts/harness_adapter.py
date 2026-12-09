@@ -160,6 +160,61 @@ class OpenclawAdapter(HarnessAdapter):
                 return max(cands, key=lambda p: p.stat().st_size)
         return self._sqlite_path(agent_name)
 
+    @staticmethod
+    def _sqlite_runtime_final_rounds(db_path: Path, transcript_texts: List[str]) -> int:
+        """统计 trajectory_runtime_events 里 model.completed 的「纯文本收尾轮」数。
+
+        openclaw 8.x (openclaw-tui) 每轮的最终答复消息只进 trajectory_runtime_events
+        的 model.completed 事件 (data.assistantTexts / stopReason), **不落
+        transcript_events** —— 只扫 transcript_events 会把最终答复轮全部漏掉,
+        plain_rounds 恒 0, L1 门槛 (≥3 工具调用 + ≥1 纯文本轮) 永远过不了,
+        整个任务被误判 L0 (即便 evaluator 已裁决完成度 1.0)。
+
+        判定: type==model.completed 且未中断 (aborted/externalAbort/timedOut 均否,
+        promptErrorSource 为空)、stopReason=='stop' (本轮以纯文本收尾, 未再请求工具)、
+        assistantTexts 末条非空 —— 每个这样的事件计 1 轮纯文本收尾。
+
+        transcript_texts 为 transcript_events 里出现过的 assistant 文本清单:
+        老布局(或某些版本)会把最终答复也写进 transcript_events, 此时同一轮已被
+        上面主循环统计过, 按文本包含关系去重跳过, 不双计。
+        """
+        try:
+            con = sqlite3.connect(str(db_path))
+        except sqlite3.Error:
+            return 0
+        try:
+            rows = con.execute(
+                "SELECT event_json FROM trajectory_runtime_events "
+                "WHERE event_json IS NOT NULL ORDER BY seq"
+            ).fetchall()
+        except sqlite3.Error:
+            return 0
+        finally:
+            con.close()
+        count = 0
+        for (raw,) in rows:
+            try:
+                obj = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if obj.get("type") != "model.completed":
+                continue
+            data = obj.get("data") or {}
+            if data.get("aborted") or data.get("externalAbort") or data.get("timedOut"):
+                continue
+            if data.get("promptErrorSource"):
+                continue
+            if data.get("stopReason") != "stop":
+                continue
+            texts = data.get("assistantTexts") or []
+            final_text = texts[-1] if texts and isinstance(texts[-1], str) else ""
+            if not final_text.strip():
+                continue
+            if any(final_text in t for t in transcript_texts):
+                continue    # 该轮已作为 transcript_events 的 assistant 消息统计过
+            count += 1
+        return count
+
     def analyze(self, path: Path, agent_name: str) -> Dict[str, int]:
         """分析一条 assistant 轨迹并提取 token 用量。
 
@@ -170,12 +225,17 @@ class OpenclawAdapter(HarnessAdapter):
           assistant_rounds : assistant 消息轮数
           *_tokens         : 各 assistant 消息 usage 字段累加 (无 usage 时 = 0)
 
-        path 后缀为 .sqlite 时走 sqlite 分支 (openclaw-tui 沙箱布局)。
+        path 后缀为 .sqlite 时走 sqlite 分支 (openclaw-tui 沙箱布局):
+        先扫 transcript_events, 再补 trajectory_runtime_events 里 model.completed
+        的纯文本收尾轮 (最终答复消息不落 transcript_events, 见
+        _sqlite_runtime_final_rounds —— token 仍只按 transcript_events 口径,
+        model.completed 的 usage 是整 run 聚合值, 加进来会双计)。
         """
         tool_calls = 0
         plain_rounds = 0
         assistant_rounds = 0
         input_tk = output_tk = reasoning_tk = 0
+        assistant_texts: List[str] = []   # transcript_events 里的 assistant 文本(去重用)
 
         if path.suffix == ".sqlite":
             events = self._iter_sqlite_events(path)
@@ -199,8 +259,12 @@ class OpenclawAdapter(HarnessAdapter):
             content = msg.get("content")
             if isinstance(content, str):
                 parts_types = ["text"] if content else []
+                assistant_texts.append(content)
             elif isinstance(content, list):
                 parts_types = [p.get("type") for p in content if isinstance(p, dict)]
+                for p in content:
+                    if isinstance(p, dict) and p.get("type") == "text" and p.get("text"):
+                        assistant_texts.append(p.get("text"))
             else:
                 parts_types = []
 
@@ -208,6 +272,12 @@ class OpenclawAdapter(HarnessAdapter):
             tool_calls += n_tc
             if n_tc == 0:
                 plain_rounds += 1
+
+        # sqlite 布局: 补上只存在于 trajectory_runtime_events 的最终纯文本轮
+        if path.suffix == ".sqlite":
+            finals = self._sqlite_runtime_final_rounds(path, assistant_texts)
+            plain_rounds += finals
+            assistant_rounds += finals
 
         return {
             "tool_calls": tool_calls,
