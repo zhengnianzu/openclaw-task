@@ -7,7 +7,7 @@ import httpx
 from openai import OpenAI
 
 if TYPE_CHECKING:
-    from src.config import WorkspaceMultiTurn
+    from src.config import MultiTurnConfig
 
 
 # 配置 api_use.log，每次调用追加一行 JSON
@@ -103,7 +103,7 @@ class User_simulator:
 
     def chat(
         self, query: str, evaluator_feedback: str | None = None, *,
-        multi_turn: "WorkspaceMultiTurn | None" = None, remaining_turns: int | None = None,
+        multi_turn: "MultiTurnConfig | None" = None, remaining_turns: int | None = None,
     ) -> str:
         """
         接收 agent 发来的消息（query），返回模拟用户的回复。

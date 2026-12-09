@@ -525,7 +525,7 @@ python test_automation.py "工作空间"
 }
 ```
 
-### 通用 workspace 多轮任务示例
+### 多轮任务示例
 
 在现有任务配置的 `queries[]` 中，为需要用户模拟器追问的题目添加 `multi_turn`。
 下面是配置片段，合并到现有任务即可；原有 `agents`、依赖材料和 `evaluate` 配置不变。

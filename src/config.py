@@ -149,7 +149,7 @@ def warn_agent_model_conflict(
 _NonBlankText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
-class WorkspaceMultiTurn(BaseModel):
+class MultiTurnConfig(BaseModel):
     full_goal: _NonBlankText
     guide: list[_NonBlankText] = Field(min_length=1)
 
@@ -161,7 +161,7 @@ class QueryItem(BaseModel):
     session_name: Optional[str] = Field("main", description="会话名称")
     timeout: Optional[int] = Field(3600, description="超时时间(秒)")
     use_simulator: bool = Field(True, description="是否启用 user-simulator 进行多轮对话,默认 True")
-    multi_turn: Optional[WorkspaceMultiTurn] = None
+    multi_turn: Optional[MultiTurnConfig] = None
     evaluate: Optional[EvaluateConfig] = Field(None, description="第三方 evaluator 配置(query 内联块);为空则本 query 不评估。rubric/eval_step 等迁入此块")
 
     @model_validator(mode="after")
