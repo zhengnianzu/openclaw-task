@@ -203,6 +203,9 @@ async def execute_queries(
         logger.info("[Q] %s", query.text)
 
         query_text = _replace_variables(query.text, results)
+        multi_turn = query.multi_turn
+        if multi_turn is not None and max_turn < 2:
+            raise ValueError(f"Query {idx}: multi_turn requires user_max_turn >= 2")
 
         options = None
         if query.timeout:
@@ -223,6 +226,8 @@ async def execute_queries(
                 if query_simulator is not None:
                     simulators[base_session] = query_simulator
 
+        if multi_turn is not None and query_simulator is None:
+            raise ValueError(f"Query {idx}: multi_turn requires an available user simulator")
         if query_simulator is not None:
             query_simulator.update_origin_query(query_text)
 
@@ -326,7 +331,13 @@ async def execute_queries(
                 trajectory, evaluator, agent=agent, before_history=before_history,
             )
 
-            user_reply = query_simulator.chat(agent_reply + bg_notice, evaluator_feedback=evaluator_feedback)
+            if multi_turn is not None:
+                user_reply = query_simulator.chat(
+                    agent_reply + bg_notice, evaluator_feedback=evaluator_feedback,
+                    multi_turn=multi_turn, remaining_turns=max_turn - turn,
+                )
+            else:
+                user_reply = query_simulator.chat(agent_reply + bg_notice, evaluator_feedback=evaluator_feedback)
             logger.debug("[S%d] %s", turn, user_reply)
 
             # 空 user_reply 绝不能原样作为下一轮 current_query 下发给网关

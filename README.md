@@ -525,6 +525,40 @@ python test_automation.py "工作空间"
 }
 ```
 
+### 通用 workspace 多轮任务示例
+
+在现有任务配置的 `queries[]` 中，为需要用户模拟器追问的题目添加 `multi_turn`。
+下面是配置片段，合并到现有任务即可；原有 `agents`、依赖材料和 `evaluate` 配置不变。
+
+```json
+{
+  "simulator_config": "configs/user_proxy_model.json",
+  "user_max_turn": 5,
+  "queries": [
+    {
+      "agent_name": "main",
+      "session_name": "task_001",
+      "text": "先汇总工作区里的销售表，告诉我各区域的销售额。",
+      "use_simulator": true,
+      "multi_turn": {
+        "full_goal": "完成区域销售汇总和异常分析，生成可复核的 Excel 报告。",
+        "guide": [
+          "看到区域汇总后，再要求分析异常数据并说明依据。",
+          "如果发现月份缺失，要求标明缺口，不要自行补齐。",
+          "分析完成后，再要求生成包含汇总和必要明细的 Excel。"
+        ]
+      }
+    }
+  ]
+}
+```
+
+- `text` 是主 Agent 的首轮消息，应足以开工，不用把后续要求全部提前写出来。
+- `full_goal` 是完整目标；`guide` 写后续需求、触发条件或修订意图。两者只提供给用户模拟器。模拟器根据 Agent 的实际回复，在同一个会话里自然追问，不逐条照念，也不补造材料或事实。
+- **顶层 `user_max_turn` 控制轮次上限**，默认 `5`，显式多轮任务至少设为 `2`。上限包含首轮，任务完成可提前结束。需要三次独立追问时，应至少留四轮；预算耗尽不等于任务完成。
+- 使用 `multi_turn` 时不要关闭 `use_simulator`，并确保平台提供的 `simulator_config` 包含可用的 `user_simulator` 模型配置。
+- 不带 `multi_turn`（或为 `null`）的任务沿用原行为和顶层 `user_max_turn`，不需要迁移。
+
 ## 核心组件
 
 ### ConfigLoader
