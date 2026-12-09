@@ -119,20 +119,46 @@ class HarnessAdapter:
 class OpenclawAdapter(HarnessAdapter):
     name = "openclaw"
 
+    # openclaw-tui 沙箱内 sqlite 路径: ~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite
+    # transcript_events.event_json 与 openclaw jsonl 行同形态 (含 type/message 字段)。
+    def _sqlite_path(self, agent_name: str) -> Optional[Path]:
+        p = Path(f"~/.openclaw/agents/{agent_name}/agent/openclaw-agent.sqlite").expanduser()
+        return p if p.is_file() else None
+
+    @staticmethod
+    def _iter_sqlite_events(db_path: Path):
+        """逐条 yield transcript_events.event_json (解析为 dict), 失败行跳过。"""
+        try:
+            con = sqlite3.connect(str(db_path))
+        except sqlite3.Error:
+            return
+        try:
+            for (raw,) in con.execute(
+                "SELECT event_json FROM transcript_events WHERE event_json IS NOT NULL ORDER BY seq"
+            ):
+                try:
+                    yield json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+        except sqlite3.Error:
+            return
+        finally:
+            con.close()
+
     def find_trajectory(self, agent_name: str) -> Optional[Path]:
-        """定位指定 agent 的 assistant 轨迹 (.jsonl, 文件名不含 trajectory)。
-        多条候选时取「文件最大者」(通常也是最完整的一次运行)。
+        """定位指定 agent 的 assistant 轨迹。
+        优先 sessions/ 下的 .jsonl (openclaw 主流程), 取「文件最大者」;
+        缺失时回退 openclaw-tui 的 agent/openclaw-agent.sqlite。
         """
         sessions_dir = Path(f"~/.openclaw/agents/{agent_name}/sessions").expanduser()
-        if not sessions_dir.is_dir():
-            return None
-        cands = [
-            p for p in sorted(sessions_dir.iterdir())
-            if p.suffix == ".jsonl" and "trajectory" not in p.name
-        ]
-        if not cands:
-            return None
-        return max(cands, key=lambda p: p.stat().st_size)
+        if sessions_dir.is_dir():
+            cands = [
+                p for p in sorted(sessions_dir.iterdir())
+                if p.suffix == ".jsonl" and "trajectory" not in p.name
+            ]
+            if cands:
+                return max(cands, key=lambda p: p.stat().st_size)
+        return self._sqlite_path(agent_name)
 
     def analyze(self, path: Path, agent_name: str) -> Dict[str, int]:
         """分析一条 assistant 轨迹并提取 token 用量。
@@ -143,48 +169,45 @@ class OpenclawAdapter(HarnessAdapter):
           plain_rounds     : 不带工具调用的 assistant 轮数 (只有 thinking / text)
           assistant_rounds : assistant 消息轮数
           *_tokens         : 各 assistant 消息 usage 字段累加 (无 usage 时 = 0)
+
+        path 后缀为 .sqlite 时走 sqlite 分支 (openclaw-tui 沙箱布局)。
         """
         tool_calls = 0
         plain_rounds = 0
         assistant_rounds = 0
         input_tk = output_tk = reasoning_tk = 0
 
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if obj.get("type") != "message":
-                    continue
-                msg = obj.get("message") or {}
-                if msg.get("role") != "assistant":
-                    continue
+        if path.suffix == ".sqlite":
+            events = self._iter_sqlite_events(path)
+        else:
+            events = self._iter_jsonl_events(path)
 
-                assistant_rounds += 1
-                # token 用量: 每条 assistant 消息可能有 usage
-                usage = msg.get("usage")
-                if isinstance(usage, dict):
-                    input_tk += usage.get("input") or 0
-                    output_tk += usage.get("output") or 0
-                    reasoning_tk += usage.get("reasoningTokens") or 0
+        for obj in events:
+            if obj.get("type") != "message":
+                continue
+            msg = obj.get("message") or {}
+            if msg.get("role") != "assistant":
+                continue
 
-                content = msg.get("content")
-                if isinstance(content, str):
-                    parts_types = ["text"] if content else []
-                elif isinstance(content, list):
-                    parts_types = [p.get("type") for p in content if isinstance(p, dict)]
-                else:
-                    parts_types = []
+            assistant_rounds += 1
+            usage = msg.get("usage")
+            if isinstance(usage, dict):
+                input_tk += usage.get("input") or 0
+                output_tk += usage.get("output") or 0
+                reasoning_tk += usage.get("reasoningTokens") or 0
 
-                n_tc = parts_types.count("toolCall")
-                tool_calls += n_tc
-                if n_tc == 0:
-                    # 只有 reasoning(thinking) 和 content(text)，没有 toolCall
-                    plain_rounds += 1
+            content = msg.get("content")
+            if isinstance(content, str):
+                parts_types = ["text"] if content else []
+            elif isinstance(content, list):
+                parts_types = [p.get("type") for p in content if isinstance(p, dict)]
+            else:
+                parts_types = []
+
+            n_tc = parts_types.count("toolCall")
+            tool_calls += n_tc
+            if n_tc == 0:
+                plain_rounds += 1
 
         return {
             "tool_calls": tool_calls,
@@ -195,6 +218,47 @@ class OpenclawAdapter(HarnessAdapter):
             "reasoning_tokens": reasoning_tk,
             "total_tokens": input_tk + output_tk + reasoning_tk,
         }
+
+    @staticmethod
+    def _iter_jsonl_events(path: Path):
+        """逐行 yield jsonl 行解析结果, 失败行跳过。"""
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+    def extract_eval_traj_verdict(self, path: Optional[Path]) -> Tuple[bool, Optional[float]]:
+        """sqlite 时按 transcript_events 重放 assistant 文本走 _first_verdict_round,
+        否则沿用基类 jsonl 路径。"""
+        if not path:
+            return False, None
+        if path.suffix != ".sqlite":
+            return super().extract_eval_traj_verdict(path)
+        if not path.is_file():
+            return False, None
+        rounds: Dict[Any, str] = {}
+        order: List[Any] = []
+        # 与 task_status._eval_traj_rounds_from_jsonl 同口径: 按 message.id 去重分轮
+        from scripts.task_status import _round_key, _assistant_text
+        for i, obj in enumerate(self._iter_sqlite_events(path)):
+            if obj.get("type") != "message":
+                continue
+            msg = obj.get("message") or {}
+            if msg.get("role") != "assistant":
+                continue
+            key = _round_key(msg.get("id"), i)
+            txt = _assistant_text(msg.get("content"))
+            if key not in rounds:
+                rounds[key] = txt
+                order.append(key)
+            else:
+                rounds[key] += "\n" + txt
+        return _first_verdict_round([rounds[k] for k in order])
 
 
 class HermesAdapter(HarnessAdapter):
@@ -1607,6 +1671,7 @@ class TaichuAdapter(HarnessAdapter):
 HARNESS_ADAPTER_CLASSES: Dict[str, type] = {
     "openclaw": OpenclawAdapter,
     "openclaw-local": OpenclawAdapter,
+    "openclaw-tui": OpenclawAdapter,
     "hermes": HermesAdapter,
     "claude-code": ClaudeCodeAdapter,
     "dsh": DshAdapter,
