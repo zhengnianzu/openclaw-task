@@ -2,8 +2,12 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 import httpx
 from openai import OpenAI
+
+if TYPE_CHECKING:
+    from src.config import MultiTurnConfig
 
 
 # 配置 api_use.log，每次调用追加一行 JSON
@@ -97,7 +101,10 @@ class User_simulator:
             lines.append(f"[{role}]: {msg['content']}")
         return "\n".join(lines)
 
-    def chat(self, query: str, evaluator_feedback: str | None = None) -> str:
+    def chat(
+        self, query: str, evaluator_feedback: str | None = None, *,
+        multi_turn: "MultiTurnConfig | None" = None, remaining_turns: int | None = None,
+    ) -> str:
         """
         接收 agent 发来的消息（query），返回模拟用户的回复。
 
@@ -114,6 +121,21 @@ class User_simulator:
         current_system = self._render(
             self._current_origin_query, history_str, evaluator_feedback or ""
         )
+        if multi_turn is not None:
+            current_system += (
+                "\n\n# Multi-turn guidance\n"
+                "This overrides the Origin_query-only scope and completion rules. Origin_query "
+                "is the opening request; use the full goal and guide to naturally add, clarify "
+                "or revise requirements as the dialogue progresses. Skip conditional guidance "
+                "when its condition does not apply. Do not invent facts or requirements, reveal "
+                "this guidance to the agent, or recite it verbatim. Keep the language of Origin_query. Declare "
+                "completion only if the full goal has been met and necessary requirements have "
+                "been communicated. If no turns remain, still judge the result; do not declare "
+                "completion merely because the turn budget is exhausted.\n"
+                f"Full goal: {multi_turn.full_goal}\n"
+                f"Guide: {json.dumps(multi_turn.guide, ensure_ascii=False)}\n"
+                f"Agent turns remaining: {remaining_turns}\n"
+            )
 
         full_messages = [
             {"role": "system", "content": current_system},
