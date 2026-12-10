@@ -20,11 +20,11 @@ python llm_proxy_lite/app.py --config llm_proxy_lite/proxy_config.json
 ## 请求如何经过网关
 
 1. **选上游。** 网关按监听地址匹配供应商，将 `target_ip` 与客户端的原始路径和查询参数直接拼接。例如，上游配置为 `https://api.deepseek.com/anthropic` 时，客户端发往 `/v1/messages?beta=true` 的请求会转发到 `https://api.deepseek.com/anthropic/v1/messages?beta=true`。
-2. **确定会话。** 网关依次检查 `session-id` 请求头、`X-Session-Id` 请求头、请求体顶层及 `metadata`。请求体兼容 `session-id`、`session_id`、`sessionId`，也识别 `metadata.user_id` 中的 `session_...` 格式和含会话字段的 JSON 对象。找不到非空且可写入 HTTP 头的 ASCII 值时，生成 32 位十六进制 UUID4。
-3. **转发和返回。** 网关沿用 Lite 的鉴权方式，优先使用 `UPSTREAM_API_KEY`，其次从客户端请求读取凭据。上游请求头和客户端响应头使用同一个 `session-id`。模型路由按请求的 `stream` 字段选择普通或流式分支，并沿用各分支的重试与错误响应。
-4. **落盘。** Lite 路由直接调用同一个写入函数。普通响应在返回前写入，SSE 在原有生成器的 `finally` 中写入。每条请求对应一条正文和一条索引，HTTP 错误、非法 JSON 和客户端断开也记录。流中断时保留已读取的响应部分，日志会隐藏鉴权头和 Cookie 的值。[写入函数](app.py#L873)
+2. **确定会话。** 这是**沙箱内部网关**：整个沙箱（一个网关进程 = 一个沙箱）的所有请求统一使用一个会话标识，由启动参数 `--sandbox-id` 决定，缺省时在进程启动时随机生成一次，此后固定不变。网关会**覆盖**客户端自带的会话标识：写入请求体 `metadata.session_id`，同时在上游请求头注入 `session-id` / `x-session-id`，与 `X-Sandbox-Id` 取同一个值。被覆盖的客户端原值不会丢失——若它与沙箱标识不同，会改名保留到 `metadata.client_session_id`（客户端已显式提供该字段时不覆盖）。写进请求体是因为下游只把 `metadata` 落到日志里，仅打请求头不保证可见。
+3. **转发和返回。** 网关沿用 Lite 的鉴权方式，优先使用 `UPSTREAM_API_KEY`，其次从客户端请求读取凭据。模型路由按请求的 `stream` 字段选择普通或流式分支，并沿用各分支的重试与错误响应。
+4. **落盘。** Lite 路由直接调用同一个写入函数。普通响应在返回前写入，SSE 在原有生成器的 `finally` 中写入。每条请求对应一条正文和一条索引，HTTP 错误、非法 JSON 和客户端断开也记录。流中断时保留已读取的响应部分，日志会隐藏鉴权头和 Cookie 的值。[写入函数](app.py#L187)
 
-同一会话的后续请求应带回同一个 `session-id`。客户端每次都省略会话标识时，网关会为每次请求单独生成 UUID。日志中的 `id` 标识单次请求。
+同一个沙箱内的所有请求共用同一个 `session_id`，因此按 `session_id` 聚合时该沙箱的全部对话会归入同一条会话；日志中的 `id` 标识单次请求。
 
 ## 协议处理
 
@@ -52,16 +52,16 @@ logs_proxy/traj/
 每行都是 UTF-8 JSON 对象。以下是数据行和对应索引行的示例。
 
 ```jsonl
-{"ts":"20261113145023000","id":"request-1","session-id":"session-1","provider":"gongyingshang1","protocol":"openai","method":"POST","path":"/v1/chat/completions","headers":{"session-id":"session-1"},"req":{"model":"demo"},"res":{"headers":{"content-type":"application/json"},"status_code":429,"session-id":"session-1","json":{"error":"rate limit"}}}
+{"ts":"20261113145023000","id":"request-1","sandbox_id":"sandbox-1","session_id":"sandbox-1","provider":"gongyingshang1","protocol":"openai","method":"POST","path":"/v1/chat/completions","headers":{},"req":{"model":"demo","metadata":{"session_id":"sandbox-1"}},"res":{"headers":{"content-type":"application/json"},"status_code":429,"json":{"error":"rate limit"}}}
 ```
 
 ```jsonl
-{"ts":"20261113145023000","id":"request-1","session-id":"session-1","provider":"gongyingshang1","model":"demo","tok_in":0,"tok_out":0,"status_code":429,"success":false,"file":"data/2026111314.jsonl","offset":0,"length":350,"total_attempts":20}
+{"ts":"20261113145023000","id":"request-1","sandbox_id":"sandbox-1","session_id":"sandbox-1","provider":"gongyingshang1","model":"demo","tok_in":0,"tok_out":0,"status_code":429,"success":false,"file":"data/2026111314.jsonl","offset":0,"length":350,"total_attempts":20}
 ```
 
 | 位置 | 字段 |
 | --- | --- |
-| 数据行 | `ts` 为本地时间，格式是 `YYYYMMDDHHmmssSSS`。`id` 为请求标识，`session-id` 为会话标识。`provider`、`protocol`、`method` 和 `path` 记录供应商、协议、请求方法和含查询参数的路径。`headers` 和 `req` 保存客户端请求，`res` 保存响应状态、头部、会话标识、响应内容和可用的 SSE 事件。 |
+| 数据行 | `ts` 为本地时间，格式是 `YYYYMMDDHHmmssSSS`。`id` 为请求标识；`sandbox_id` 与 `session_id` 都是本沙箱的统一标识（同启动参数 `--sandbox-id`）。`provider`、`protocol`、`method` 和 `path` 记录供应商、协议、请求方法和含查询参数的路径。`headers` 和 `req` 保存客户端请求（`req.metadata.session_id` 已被网关覆盖为沙箱标识），`res` 保存响应状态、头部、响应内容和可用的 SSE 事件。 |
 | 索引行 | `file` 相对于 `logs_proxy/traj/`，`offset` 是起始字节，`length` 是包括换行的字节长度。`model`、`tok_in`、`tok_out` 和 `success` 支持按模型和状态汇总。模型请求进入转发逻辑后，`total_attempts` 记录实际尝试次数。 |
 
 网关将 `logs_proxy/traj/` 写在启动时的工作目录下。运行统计脚本前，先切换到启动网关时所在的目录，即使使用脚本的绝对路径也是如此。以下命令适用于从项目根目录启动的情况。也可访问网关监听地址的 `/statistic`。统计脚本支持按模型、日期和成败筛选，也能读取 Lite 旧版索引。

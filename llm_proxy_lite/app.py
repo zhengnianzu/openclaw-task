@@ -122,6 +122,31 @@ def _strip_task_explore_line(
     return cleaned
 
 
+def _apply_session_tag(body: dict) -> str:
+    """给本次请求打沙箱级统一 session 标识，返回该标识。
+
+    这是**沙箱内部网关**：整个沙箱（一个网关进程 = 一个沙箱）的所有请求都要带
+    同一个唯一 session id，且启动后固定不变（由 --sandbox-id 决定，缺省随机一次）。
+
+    语义是**覆盖**：客户端自己带的 metadata.session_id 会被替换成本沙箱的值，
+    因此分析侧会把该沙箱的全部请求归到同一条会话。被覆盖掉的原值不丢——
+    改名存到 metadata.client_session_id，保留客户端原始的会话标识供事后追溯。
+
+    写进 body.metadata 而不是只写 header：下游（new-api）只把 body 的 metadata
+    落到日志里，只打 header 不保证可见。
+    """
+    meta = body.get("metadata")
+    if not isinstance(meta, dict):
+        meta = {}
+        body["metadata"] = meta
+    origin = meta.get("session_id")
+    if isinstance(origin, str) and origin.strip() and origin != SANDBOX_ID:
+        # setdefault：客户端若已显式给了 client_session_id，不覆盖它
+        meta.setdefault("client_session_id", origin.strip())
+    meta["session_id"] = SANDBOX_ID
+    return SANDBOX_ID
+
+
 def build_upstream_headers(x_auth_token: str, model_id: str, req: Request) -> Dict[str, str]:
     """
     你网关/后端需要的 headers 全放这。
@@ -134,7 +159,11 @@ def build_upstream_headers(x_auth_token: str, model_id: str, req: Request) -> Di
         "x-api-key": ack,
         "Model-Id": os.environ.get("MODEL_ID") or model_id,
         "X-Sandbox-Id": SANDBOX_ID,
-        **{key: value for key, value in req.headers.items() if key in ("session-id", "x-session-id")},
+        # 沙箱级会话标识：固定注入（不再透传客户端的值），与 body.metadata.session_id
+        # 保持一致，便于下游从任意一路读取。早先这里只透传客户端已有值、缺了不补，
+        # 导致大量请求没有会话标识 —— 见 _apply_session_tag。
+        "session-id": SANDBOX_ID,
+        "x-session-id": SANDBOX_ID,
     }
 
 
@@ -205,6 +234,7 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
     trace = {
         "ts": ts, "id": state.request_id,
         "sandbox_id": SANDBOX_ID,
+        "session_id": SANDBOX_ID,
         "provider": state.provider, "protocol": protocol,
         "method": req.method, "path": req.url.path + ("?" + req.url.query if req.url.query else ""),
         "headers": dict(req.headers), "req": state.body, "res": response,
@@ -212,6 +242,7 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
     index = {
         "ts": ts, "id": state.request_id,
         "sandbox_id": SANDBOX_ID,
+        "session_id": SANDBOX_ID,
         "provider": state.provider, "model": model, "tok_in": tok_in, "tok_out": tok_out,
         "status_code": status, "success": success,
         "file": f"data/{ts[:10]}.jsonl", "total_attempts": total_attempts,
@@ -234,6 +265,8 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
 async def anthropic_messages(req: Request):
     """anthropic透传"""
     body = await req.json()
+    # 沙箱级会话标识：整条链路（body.metadata + 上游请求头）统一用同一个 id
+    _apply_session_tag(body)
     stream = bool(body.get("stream", False))
     body_model = body.get("model")
     ban_explore = BAN_EXPLORE
@@ -506,6 +539,8 @@ async def openai_chat_completions(req: Request):
       - stream: upstream OpenAI SSE pass-through
     """
     body = await req.json()
+    # 沙箱级会话标识：整条链路（body.metadata + 上游请求头）统一用同一个 id
+    _apply_session_tag(body)
     stream = bool(body.get("stream", False))
     body_model = body.get("model")
     ban_explore = BAN_EXPLORE
