@@ -44,11 +44,14 @@ app = FastAPI(title="Anthropic+OpenAI Proxy (FastAPI)")
 
 
 async def get_x_auth_token(request) -> str:
-    keys = ['authorization', 'x-api-key']
-    for key in keys:
-        ack = request.headers.get(key)
-        if isinstance(ack, str) and ack.startswith('Bearer '):
-            ack = ack.split('Bearer ')[1].strip()
+    for key in ('authorization', 'x-api-key'):
+        ack = request.headers.get(key, '').strip()
+        scheme, _, token = ack.partition(' ')
+        if scheme.lower() == 'bearer':
+            ack = token.strip()
+        elif key != 'x-api-key':
+            continue
+        if ack:
             return ack
     return ''
 
