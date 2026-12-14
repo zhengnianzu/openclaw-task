@@ -7,9 +7,7 @@ import sys
 import traceback
 import socket
 from contextlib import ExitStack
-from hashlib import sha256
 from pathlib import Path
-from time import monotonic
 from uuid import uuid4
 from urllib.parse import urlsplit
 
@@ -43,16 +41,16 @@ MAX_RETRIES = 20
 # 只加载随任务代码下发的可信脚本。没有脚本时保留原来的实时透传。
 CHECK = None
 MAX_RESAMPLES = 3
-# 只有拒采次数耗尽后才开始缓存请求指纹，拦截外层对同一步的重试。
-REJECTION_TTL_SECONDS = 60
-_exhausted: dict[bytes, float] = {}
+REJECTION_STOP = TRAJECTORY_DIR.parent / "rejection_exhausted"
+TASK_STOPPED = "任务已因拒采耗尽终止"
 if Path(__file__).with_name("reject_rule.py").is_file():
     from reject_rule import check as CHECK
 
     # 只在启用时读取配置。首次采样不占重采次数，所有尝试仍受 MAX_RETRIES 限制。
-    MAX_RESAMPLES = max(0, int(os.getenv("REJECT_MAX_RESAMPLES", MAX_RESAMPLES)))
+    MAX_RESAMPLES = min(MAX_RETRIES - 1, max(0, int(os.getenv("REJECT_MAX_RESAMPLES", MAX_RESAMPLES))))
 
 app = FastAPI(title="Anthropic+OpenAI Proxy (FastAPI)")
+app.state.rejection_exhausted = False
 
 
 
@@ -266,19 +264,10 @@ class RejectionError(Exception):
         return JSONResponse(self.payload(), status_code=422)
 
 
-def _cached_rejection(req: Request, body: dict, token: str) -> Optional[JSONResponse]:
-    # OpenClaw 会在拒采耗尽后重发同一步（实测 4 次请求 × 4 次采样）。
-    # 用完整上下文、路由、凭据和会话隔离重试；缓存只保留摘要和过期时间。
-    scope = (req.state.provider, req.url.path, req.url.query, token,
-             req.headers.get("session-id"), req.headers.get("x-session-id"), body)
-    key = sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode()).digest()
-    req.state.rejection_key = key
-    if _exhausted.get(key, 0) > monotonic():
-        # 此时尚未发出 SSE 响应头，可以直接返回 422。没有上游调用，不重复写轨迹或记账。
-        logging.info("请求 %s 命中拒采上限缓存，跳过上游调用", req.state.request_id)
-        error = RejectionError("当前步骤已达到拒采上限")
-        return JSONResponse(error.payload(), status_code=422)
-    return None
+def _check_task_active() -> None:
+    # 并发请求可能正在等待限流退避，下一次尝试前也要检查。
+    if CHECK is not None and app.state.rejection_exhausted:
+        raise RejectionError(TASK_STOPPED)
 
 
 async def _reject(req: Request, r: httpx.Response) -> bool:
@@ -292,7 +281,7 @@ async def _reject(req: Request, r: httpx.Response) -> bool:
         rejected = await asyncio.to_thread(CHECK, json.loads(r.request.content), raw)
         if not isinstance(rejected, bool):
             raise TypeError("check 必须返回 bool")
-        if not rejected:
+        if not rejected and not app.state.rejection_exhausted:
             return False
     except Exception as exc:
         logging.exception("拒采脚本执行失败")
@@ -312,10 +301,10 @@ async def _reject(req: Request, r: httpx.Response) -> bool:
     state = req.state
     if tok_in is None or tok_out is None:
         state.usage_missing = getattr(state, "usage_missing", 0) + 1
-    if rule_error is not None:
-        # 检测故障属于本次调用失败，保留费用，但不把它算作规则命中。
+    if rule_error is not None or not rejected:
+        # 脚本故障或其他并发请求已耗尽时，不交付在途候选。保留用量，不算规则命中。
         state.failed_usage = (tok_in or 0, tok_out or 0)
-        raise RejectionError("拒采脚本执行失败") from rule_error
+        raise RejectionError("拒采脚本执行失败" if rule_error else TASK_STOPPED) from rule_error
 
     state.reject_count = getattr(state, "reject_count", 0) + 1
     state.reject_tok_in = getattr(state, "reject_tok_in", 0) + (tok_in or 0)
@@ -323,11 +312,9 @@ async def _reject(req: Request, r: httpx.Response) -> bool:
     logging.info("请求 %s 第 %d 次拒采", state.request_id, state.reject_count)
     # 最后一次也已消耗 Token，记账后才判断是否耗尽。
     if state.reject_count > MAX_RESAMPLES:
-        # 只有首次采样和全部 MAX_RESAMPLES 次重采都被拒绝，才写入缓存（默认共 4 次）。
-        # 还有重采次数、中途放行、脚本异常或网络故障时均不写入缓存。命中不续期。
-        if len(_exhausted) >= 256:
-            _exhausted.pop(next(iter(_exhausted)))
-        _exhausted[state.rejection_key] = monotonic() + REJECTION_TTL_SECONDS
+        # 只有首次采样和全部重采都被拒绝，才终止整个沙箱任务。
+        # 立刻拦截外层重试，避免客户端降级为非流式或改变上下文后重新采样。
+        app.state.rejection_exhausted = True
         raise RejectionError(f"已重新采样 {MAX_RESAMPLES} 次，仍未通过检测")
     return True
 
@@ -408,11 +395,16 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
         trace["exception"] = traceback.format_exception(error_message)
     index["offset"], index["length"] = _dump_json(TRAJECTORY_DIR / index["file"], trace)
     _dump_json(TRAJECTORY_DIR / "index.jsonl", index)
+    if CHECK is not None and getattr(state, "reject_count", 0) > MAX_RESAMPLES:
+        # SSE 在 finally 中记账。等最后一次用量和失败轨迹落盘后再通知执行器退出。
+        REJECTION_STOP.touch()
 
 
 @app.post("/v1/messages")
 async def anthropic_messages(req: Request):
     """anthropic透传"""
+    if CHECK is not None and app.state.rejection_exhausted:
+        return JSONResponse(RejectionError(TASK_STOPPED).payload(), status_code=422)
     body = await req.json()
     # 沙箱级会话标识：整条链路（body.metadata + 上游请求头）统一用同一个 id
     _apply_session_tag(body)
@@ -449,9 +441,6 @@ async def anthropic_messages(req: Request):
     elif "tools" in body:
         body.pop("tools", None)
 
-    if CHECK is not None and (cached := _cached_rejection(req, body, x_auth_token)):
-        return cached
-
     # ---- non-stream ----
     if not stream:
         r = None
@@ -465,8 +454,9 @@ async def anthropic_messages(req: Request):
                     trust_env=TRUST_ENV,
             ) as client:
                 for attempt in range(MAX_RETRIES):
-                    upstream_attempts += 1
                     try:
+                        _check_task_active()
+                        upstream_attempts += 1
                         r = await client.post(upstream_url, headers=upstream_headers, json=body)
                         last_exception = None
                         if r.status_code == 200:
@@ -542,11 +532,12 @@ async def anthropic_messages(req: Request):
                     trust_env=TRUST_ENV,
             ) as client:
                 for attempt in range(MAX_RETRIES):
-                    upstream_attempts += 1
                     upstream_status = None
                     log_error = None
                     log_buf = bytearray()
                     try:
+                        _check_task_active()
+                        upstream_attempts += 1
                         async with client.stream("POST", upstream_url, headers=retry_headers, json=body) as r:
                             # 写入流事件或向客户端发送首块之前决定是否重采。
                             if CHECK is not None and await _reject(req, r):
@@ -700,6 +691,8 @@ async def openai_chat_completions(req: Request):
       - non-stream: upstream JSON pass-through
       - stream: upstream OpenAI SSE pass-through
     """
+    if CHECK is not None and app.state.rejection_exhausted:
+        return JSONResponse(RejectionError(TASK_STOPPED).payload(), status_code=422)
     body = await req.json()
     # 沙箱级会话标识：整条链路（body.metadata + 上游请求头）统一用同一个 id
     _apply_session_tag(body)
@@ -736,10 +729,6 @@ async def openai_chat_completions(req: Request):
     elif "tools" in body:
         body.pop("tools", None)
 
-
-    if CHECK is not None and (cached := _cached_rejection(req, body, x_auth_token)):
-        return cached
-
     # ---- non-stream ----
     if not stream:
         r = None
@@ -753,8 +742,9 @@ async def openai_chat_completions(req: Request):
                     trust_env=TRUST_ENV,
             ) as client:
                 for attempt in range(MAX_RETRIES):
-                    upstream_attempts += 1
                     try:
+                        _check_task_active()
+                        upstream_attempts += 1
                         r = await client.post(upstream_url, headers=upstream_headers, json=body)
                         last_exception = None
                         if r.status_code == 200:
@@ -835,11 +825,12 @@ async def openai_chat_completions(req: Request):
                     trust_env=TRUST_ENV,
             ) as client:
                 for attempt in range(MAX_RETRIES):
-                    upstream_attempts += 1
                     upstream_status = None
                     log_error = None
                     log_buf = bytearray()
                     try:
+                        _check_task_active()
+                        upstream_attempts += 1
                         async with client.stream("POST", upstream_url, headers=retry_headers, json=body) as r:
                             # 写入流事件或向客户端发送首块之前决定是否重采。
                             if CHECK is not None and await _reject(req, r):
@@ -1032,6 +1023,9 @@ def main() -> None:
                 listeners[listener.getsockname()[:2]] = (name, target)
                 logging.info("%s 监听 %s:%s，转发至 %s", name, host, port, target)
             app.state.listeners = listeners
+            if CHECK is not None:
+                # 一个 Hive 沙箱任务独占一个代理，只有新代理启动时清理上次的标志。
+                REJECTION_STOP.unlink(missing_ok=True)
             uvicorn.Server(uvicorn.Config(app, proxy_headers=False)).run(sockets=sockets)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"网关启动失败：{exc}\n")

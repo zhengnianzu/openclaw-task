@@ -1,15 +1,30 @@
-"""随任务代码下发可信的 reject_rule.py（可将本示例改名），在网关启动时加载。
-
-check 收到请求体副本和原始响应字节，返回 True 拒绝、False 放行。仅做本地判断。
-启用后 SSE 会缓存到整步结束，REJECT_MAX_RESAMPLES 默认允许额外请求 3 次。
+"""复制本文件为 reject_rule.py，通常只需要修改下面的 check 函数。
+用法、示例和自测见同目录 PROXY_GATEWAY.md 的「编写拒采脚本」。
 """
 
 import json
 
 
 def check(request: dict, response: bytes) -> bool:
-    """示例规则：回复末尾同一段文字连续出现四次。"""
-    parts = []
+    """True 拒绝，False 放行。重采和终止由网关处理。"""
+    # 只取当前回复正文。纯工具调用可能没有正文。
+    text = response_text(request, response)
+    # 默认拒绝末尾连续重复四遍的文字，也可以在这里组合其他规则。
+    # 例如 return has_repeated_suffix(text, times=4) or "{{待填写}}" in text
+    return has_repeated_suffix(text, times=4)
+
+
+def has_repeated_suffix(text: str, times: int = 4) -> bool:
+    """检查末尾是否连续重复同一段 6～128 个字符的文字，times 至少为 2。"""
+    if times < 2:
+        raise ValueError("重复次数至少为 2")
+    text = text.rstrip()
+    max_length = min(128, len(text) // times)
+    return any(text.endswith(text[-n:] * times) for n in range(6, max_length + 1))
+
+
+def response_events(request: dict, response: bytes):
+    """按顺序读取响应对象。可用来检查工具调用等非正文内容。"""
     # 普通响应只解析一次，流式响应从 data 行中提取文本片段。
     messages = response.splitlines() if request.get("stream") else [response]
     for data in messages:
@@ -23,9 +38,14 @@ def check(request: dict, response: bytes) -> bool:
             event = json.loads(data)
         except ValueError:
             continue
-        if not isinstance(event, dict):
-            continue
+        if isinstance(event, dict):
+            yield event
 
+
+def response_text(request: dict, response: bytes) -> str:
+    """拼接当前候选的正文，不包含请求历史、思考和工具参数。"""
+    parts = []
+    for event in response_events(request, response):
         # Chat Completions 的完整回复在 message 中，流式增量在 delta 中。
         for choice in event.get("choices") or []:
             parts.append((choice.get("delta") or choice.get("message") or {}).get("content") or "")
@@ -41,7 +61,4 @@ def check(request: dict, response: bytes) -> bool:
             parts.append(event["delta"].get("text"))
         parts.extend(block.get("text") for block in event.get("content") or [])
 
-    text = "".join(part for part in parts if isinstance(part, str)).rstrip()
-    # 限制重复单元长度，减少短标点和格式字符造成的误判。
-    max_length = min(128, len(text) // 4)
-    return any(text.endswith(text[-n:] * 4) for n in range(6, max_length + 1))
+    return "".join(part for part in parts if isinstance(part, str))
