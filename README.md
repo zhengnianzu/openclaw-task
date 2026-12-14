@@ -18,7 +18,7 @@
 
 ## 模型 API 转发网关
 
-网关转发模型请求，记录轨迹和 Token 用量。按需[启用逐步拒采](llm_proxy_lite/PROXY_GATEWAY.md#编写拒采脚本)，在执行工具或返回回复前检查模型输出。[网关配置与使用说明](llm_proxy_lite/PROXY_GATEWAY.md)
+网关基于 llm-proxy-lite，可按端口转发模型 API 请求，并将会话和响应记录写入小时 JSONL 文件。[配置与使用说明](llm_proxy_lite/PROXY_GATEWAY.md)
 
 ## 镜像管理
 1. openclaw-tui: 
