@@ -146,7 +146,9 @@ def _aggregate_index_entries(entries, model_filter, date_start, date_end, status
         if status not in ("全部", "成功" if is_success else "失败"):
             continue
         item = model_count_data[_model]["success" if is_success else "error"]
-        item.count += 1
+        # 失败步骤拆出的拒采用量归到成功生成的 Token，不增加放行次数或实际采样次数。
+        if entry.get("record_type") != "rejected_usage":
+            item.count += 1
         # tok_in/out 已包含拒采，下面的拒采字段只用于明细，不能再次加进总量。
         item.input_token_num += tok_in
         item.output_token_num += tok_out
@@ -257,7 +259,8 @@ def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', 
 
     for groups in model_count_data.values():
         for item in groups.values():
-            if not item.count:
+            # 全部拒采时没有成功放行的步骤，仍要汇总上游已生成的用量。
+            if not item.count and not item.reject_count:
                 continue
             exclude = {"error_counts", "error_examples"} if item.status == "success" else {"stream_counts"}
             # 旧索引和未开启拒采的任务保持原有 /statistic 响应结构。
@@ -325,7 +328,7 @@ API 调用统计摘要
 --------------------------------------------------------------------------------
 """
     for key, val in model_count_data.items():
-        if val['success'].count > 0:
+        if val['success'].count > 0 or val['success'].reject_count:
             _count = val['success'].count
             _input_token = val['success'].input_token_num
             _output_token = val['success'].output_token_num

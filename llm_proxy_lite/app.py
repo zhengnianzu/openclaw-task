@@ -7,7 +7,9 @@ import sys
 import traceback
 import socket
 from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 from urllib.parse import urlsplit
 
@@ -41,6 +43,9 @@ MAX_RETRIES = 20
 # 只加载随任务代码下发的可信脚本。没有脚本时保留原来的实时透传。
 CHECK = None
 MAX_RESAMPLES = 3
+# 只有拒采次数耗尽后才开始缓存请求指纹，拦截外层对同一步的重试。
+REJECTION_TTL_SECONDS = 60
+_exhausted: dict[bytes, float] = {}
 if Path(__file__).with_name("reject_rule.py").is_file():
     from reject_rule import check as CHECK
 
@@ -261,6 +266,21 @@ class RejectionError(Exception):
         return JSONResponse(self.payload(), status_code=422)
 
 
+def _cached_rejection(req: Request, body: dict, token: str) -> Optional[JSONResponse]:
+    # OpenClaw 会在拒采耗尽后重发同一步（实测 4 次请求 × 4 次采样）。
+    # 用完整上下文、路由、凭据和会话隔离重试；缓存只保留摘要和过期时间。
+    scope = (req.state.provider, req.url.path, req.url.query, token,
+             req.headers.get("session-id"), req.headers.get("x-session-id"), body)
+    key = sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode()).digest()
+    req.state.rejection_key = key
+    if _exhausted.get(key, 0) > monotonic():
+        # 此时尚未发出 SSE 响应头，可以直接返回 422。没有上游调用，不重复写轨迹或记账。
+        logging.info("请求 %s 命中拒采上限缓存，跳过上游调用", req.state.request_id)
+        error = RejectionError("当前步骤已达到拒采上限")
+        return JSONResponse(error.payload(), status_code=422)
+    return None
+
+
 async def _reject(req: Request, r: httpx.Response) -> bool:
     """在响应对下游可见之前检查候选。返回 True 时沿用原请求重试当前步骤。"""
     if r.status_code != 200:
@@ -303,6 +323,11 @@ async def _reject(req: Request, r: httpx.Response) -> bool:
     logging.info("请求 %s 第 %d 次拒采", state.request_id, state.reject_count)
     # 最后一次也已消耗 Token，记账后才判断是否耗尽。
     if state.reject_count > MAX_RESAMPLES:
+        # 只有首次采样和全部 MAX_RESAMPLES 次重采都被拒绝，才写入缓存（默认共 4 次）。
+        # 还有重采次数、中途放行、脚本异常或网络故障时均不写入缓存。命中不续期。
+        if len(_exhausted) >= 256:
+            _exhausted.pop(next(iter(_exhausted)))
+        _exhausted[state.rejection_key] = monotonic() + REJECTION_TTL_SECONDS
         raise RejectionError(f"已重新采样 {MAX_RESAMPLES} 次，仍未通过检测")
     return True
 
@@ -344,12 +369,24 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
     if CHECK is not None:
         if hasattr(state, "failed_usage"):
             index["tok_in"], index["tok_out"] = state.failed_usage
-        # 原来的统计读取 tok_in/out，拒采明细属于这两个总数的子集。
         if getattr(state, "reject_count", 0):
-            index.update(reject_count=state.reject_count, reject_tok_in=state.reject_tok_in,
+            usage = index
+            if not success:
+                # Hive 对失败记录只累计输入 Token。拒采候选已由上游正常生成，
+                # 单独合记这批用量，保留原步骤的失败状态，不把被拒内容写进正式轨迹。
+                usage = {
+                    "record_type": "rejected_usage", "parent_id": state.request_id,
+                    "id": state.request_id + "-usage", "ts": ts, "sandbox_id": SANDBOX_ID,
+                    "session_id": SANDBOX_ID, "provider": state.provider, "model": model,
+                    "success": True, "status_code": 200, "total_attempts": 0,
+                    "tok_in": 0, "tok_out": 0,
+                }
+            usage.update(reject_count=state.reject_count, reject_tok_in=state.reject_tok_in,
                          reject_tok_out=state.reject_tok_out)
-            index["tok_in"] += state.reject_tok_in
-            index["tok_out"] += state.reject_tok_out
+            usage["tok_in"] += state.reject_tok_in
+            usage["tok_out"] += state.reject_tok_out
+            if not success:
+                _dump_json(TRAJECTORY_DIR / "index.jsonl", usage)
 
         # 原逻辑将缺失的用量记为 0。只有出现零值时才需要检查上游是否真的报了 0。
         missing = getattr(state, "usage_missing", 0)
@@ -411,6 +448,9 @@ async def anthropic_messages(req: Request):
         body["tools"] = tools
     elif "tools" in body:
         body.pop("tools", None)
+
+    if CHECK is not None and (cached := _cached_rejection(req, body, x_auth_token)):
+        return cached
 
     # ---- non-stream ----
     if not stream:
@@ -696,6 +736,9 @@ async def openai_chat_completions(req: Request):
     elif "tools" in body:
         body.pop("tools", None)
 
+
+    if CHECK is not None and (cached := _cached_rejection(req, body, x_auth_token)):
+        return cached
 
     # ---- non-stream ----
     if not stream:
