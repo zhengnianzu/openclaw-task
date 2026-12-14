@@ -52,6 +52,10 @@ class DataItem(BaseModel):
     count: int = 0
     input_token_num: int = 0
     output_token_num: int = 0
+    reject_count: int = 0
+    reject_tok_in: int = 0
+    reject_tok_out: int = 0
+    usage_missing: int = 0
     error_counts: dict[str, int] = Field(default_factory=dict)
     error_examples: dict[str, str] = Field(default_factory=dict)
     stream_counts: dict[str, int] = Field(default_factory=dict)
@@ -139,17 +143,22 @@ def _aggregate_index_entries(entries, model_filter, date_start, date_end, status
                 "error": DataItem(model=_model, date_start=date_start, date_end=date_end, status="error"),
             }
 
-        if status in ["全部", "成功"] and is_success:
-            model_count_data[_model]["success"].count += 1
-            model_count_data[_model]["success"].input_token_num += tok_in
-            model_count_data[_model]["success"].output_token_num += tok_out
+        if status not in ("全部", "成功" if is_success else "失败"):
+            continue
+        item = model_count_data[_model]["success" if is_success else "error"]
+        item.count += 1
+        # tok_in/out 已包含拒采，下面的拒采字段只用于明细，不能再次加进总量。
+        item.input_token_num += tok_in
+        item.output_token_num += tok_out
+        if "reject_count" in entry:
+            item.reject_count += entry["reject_count"]
+            item.reject_tok_in += entry.get("reject_tok_in", 0)
+            item.reject_tok_out += entry.get("reject_tok_out", 0)
+        item.usage_missing += entry.get("usage_missing", 0)
+        if is_success:
             if stream_status:
-                counts = model_count_data[_model]["success"].stream_counts
-                counts[stream_status] = counts.get(stream_status, 0) + 1
-        elif status in ["全部", "失败"] and not is_success:
-            model_count_data[_model]["error"].count += 1
-            model_count_data[_model]["error"].input_token_num += tok_in
-            model_count_data[_model]["error"].output_token_num += tok_out
+                item.stream_counts[stream_status] = item.stream_counts.get(stream_status, 0) + 1
+        else:
             reason = entry.get("error_message")
             error_type = entry.get("error_type")
             if not error_type and isinstance(reason, dict):
@@ -164,10 +173,10 @@ def _aggregate_index_entries(entries, model_filter, date_start, date_end, status
                 reason = f"请求取消（{error_type}）" if error_type == "CancelledError" else error_type
             else:
                 reason = reason if isinstance(reason, str) and reason else "未记录失败原因"
-            errors = model_count_data[_model]["error"].error_counts
+            errors = item.error_counts
             errors[reason] = errors.get(reason, 0) + 1
             if entry.get("id"):
-                model_count_data[_model]["error"].error_examples.setdefault(reason, entry["id"])
+                item.error_examples.setdefault(reason, entry["id"])
 
 
 def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', status: str = '全部', **kwargs) -> dict:
@@ -246,11 +255,17 @@ def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', 
                 errors = model_count_data[_model]["error"].error_counts
                 errors[reason] = errors.get(reason, 0) + 1
 
-    for key, val in model_count_data.items():
-        if val['success'].count > 0:
-            res_data.append(val['success'].model_dump(exclude={"error_counts", "error_examples"}))
-        if val['error'].count > 0:
-            res_data.append(val['error'].model_dump(exclude={"stream_counts"}))
+    for groups in model_count_data.values():
+        for item in groups.values():
+            if not item.count:
+                continue
+            exclude = {"error_counts", "error_examples"} if item.status == "success" else {"stream_counts"}
+            # 旧索引和未开启拒采的任务保持原有 /statistic 响应结构。
+            if not item.reject_count:
+                exclude.update(("reject_count", "reject_tok_in", "reject_tok_out"))
+            if not item.usage_missing:
+                exclude.add("usage_missing")
+            res_data.append(item.model_dump(exclude=exclude))
 
     summary_success = SummaryItem(status="success")
     summary_error = SummaryItem(status="error")
@@ -266,6 +281,14 @@ def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', 
 
     res = {"data": res_data, "summary": [summary_success.model_dump(), summary_error.model_dump()]}
 
+    rejected = sum(d.get("reject_count", 0) for d in res_data)
+    reject_in = sum(d.get("reject_tok_in", 0) for d in res_data)
+    reject_out = sum(d.get("reject_tok_out", 0) for d in res_data)
+    missing = sum(d.get("usage_missing", 0) for d in res_data)
+    total_in = summary_success.total_input + summary_error.total_input
+    total_out = summary_success.total_output + summary_error.total_output
+    total = total_in + total_out
+
     print_log = f"""
 ================================================================================
 API 调用统计摘要
@@ -275,10 +298,29 @@ API 调用统计摘要
 失败调用次数: {summary_error.count}
 失败输入 Tokens: {summary_error.total_input}
 失败输出 Tokens: {summary_error.total_output}
-总输入 Tokens: {summary_success.total_input + summary_error.total_input}
-总输出 Tokens: {summary_success.total_output + summary_error.total_output}
-总 Tokens: {summary_success.total_input + summary_success.total_output + summary_error.total_input + summary_error.total_output}
-
+总输入 Tokens: {total_in}
+总输出 Tokens: {total_out}
+总 Tokens: {total}
+"""
+    if rejected:
+        # 耗尽时最后一个候选已计入拒采，失败记录本身不增加采样次数。
+        samples = summary_success.count + rejected
+        share = f"{(reject_in + reject_out) / total:.2%}" if total else "无可用数据"
+        print_log += f"""
+逐步拒采统计（已计入总量）
+采样次数（成功放行 + 拒采）: {samples}
+拒绝采样次数: {rejected} ({rejected / samples:.2%})
+拒采输入 Tokens: {reject_in}
+拒采输出 Tokens: {reject_out}
+拒采总 Tokens: {reject_in + reject_out}
+非拒采输入 Tokens: {total_in - reject_in}
+非拒采输出 Tokens: {total_out - reject_out}
+非拒采总 Tokens: {total - reject_in - reject_out}
+拒采 Token 占比: {share}
+"""
+    if missing:
+        print_log += f"用量上报不完整的响应次数: {missing}（仅统计上游已返回的用量）\n"
+    print_log += """
 按模型统计:
 --------------------------------------------------------------------------------
 """

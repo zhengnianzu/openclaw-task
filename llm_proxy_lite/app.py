@@ -38,6 +38,15 @@ TRUST_ENV = os.getenv("TRUST_ENV", "true").lower() == "true"
 # 全局默认：重试次数（不从环境变量读取）
 MAX_RETRIES = 20
 
+# 只加载随任务代码下发的可信脚本。没有脚本时保留原来的实时透传。
+CHECK = None
+MAX_RESAMPLES = 3
+if Path(__file__).with_name("reject_rule.py").is_file():
+    from reject_rule import check as CHECK
+
+    # 只在启用时读取配置。首次采样不占重采次数，所有尝试仍受 MAX_RETRIES 限制。
+    MAX_RESAMPLES = max(0, int(os.getenv("REJECT_MAX_RESAMPLES", MAX_RESAMPLES)))
+
 app = FastAPI(title="Anthropic+OpenAI Proxy (FastAPI)")
 
 
@@ -216,6 +225,88 @@ def _resp_to_obj(r):  # httpx.Response -> dict
     return base
 
 
+def _sse_data(raw):
+    """按完整 SSE 事件合并多行 data，忽略心跳和末尾半条事件。"""
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    for event in text.split("\n\n")[:-1]:
+        yield "\n".join(line[5:].removeprefix(" ") for line in event.split("\n")
+                        if line == "data" or line.startswith("data:"))
+
+
+def _token_usage(chunks):
+    """读取 JSON 或 SSE 中的累计用量，不能把流中的多个快照相加。"""
+    usage = {}
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        # Anthropic 的起始事件携带输入用量，后续事件更新输出；Responses 嵌套在 response。
+        for obj in (chunk, chunk.get("message"), chunk.get("response")):
+            if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+                usage.update({k: v for k, v in obj["usage"].items() if isinstance(v, int)})
+    tok_in = usage.get("input_tokens", usage.get("prompt_tokens"))
+    if tok_in is not None:
+        tok_in += (usage.get("cache_creation_input_tokens") or 0) + (usage.get("cache_read_input_tokens") or 0)
+    return tok_in, usage.get("output_tokens", usage.get("completion_tokens"))
+
+
+class RejectionError(Exception):
+    """规则出错或拒采耗尽时停止本步，不能再走网络异常重试。"""
+
+    def payload(self):
+        return {"type": "error", "error": {"type": "rejection_sampling_error", "message": str(self)}}
+
+    def response(self, req, protocol, model, attempts):
+        _append_index(req, protocol, model, {"status_code": 422, "json": self.payload()},
+                      success=False, total_attempts=attempts, error_message=self)
+        return JSONResponse(self.payload(), status_code=422)
+
+
+async def _reject(req: Request, r: httpx.Response) -> bool:
+    """在响应对下游可见之前检查候选。返回 True 时沿用原请求重试当前步骤。"""
+    if r.status_code != 200:
+        return False
+    # httpx 缓存已读的响应，放行后原来的 aiter_bytes() 仍可读取。规则拿到独立请求副本。
+    raw = await r.aread()
+    rule_error = None
+    try:
+        rejected = await asyncio.to_thread(CHECK, json.loads(r.request.content), raw)
+        if not isinstance(rejected, bool):
+            raise TypeError("check 必须返回 bool")
+        if not rejected:
+            return False
+    except Exception as exc:
+        logging.exception("拒采脚本执行失败")
+        rule_error = exc  # 此次响应也已消耗 Token，记账后再终止。
+
+    # 被拦截的响应不会进入正式轨迹，需要在丢弃前提取上游用量。
+    chunks = []
+    events = _sse_data(raw) if req.state.body.get("stream") else [raw]
+    for data in events:
+        if data and data != "[DONE]":
+            try:
+                chunks.append(json.loads(data))
+            except ValueError:
+                continue
+    tok_in, tok_out = _token_usage(chunks)
+    # 同一个入站请求只写一条索引。按请求累计，避免并发会话之间串账。
+    state = req.state
+    if tok_in is None or tok_out is None:
+        state.usage_missing = getattr(state, "usage_missing", 0) + 1
+    if rule_error is not None:
+        # 检测故障属于本次调用失败，保留费用，但不把它算作规则命中。
+        state.failed_usage = (tok_in or 0, tok_out or 0)
+        raise RejectionError("拒采脚本执行失败") from rule_error
+
+    state.reject_count = getattr(state, "reject_count", 0) + 1
+    state.reject_tok_in = getattr(state, "reject_tok_in", 0) + (tok_in or 0)
+    state.reject_tok_out = getattr(state, "reject_tok_out", 0) + (tok_out or 0)
+    logging.info("请求 %s 第 %d 次拒采", state.request_id, state.reject_count)
+    # 最后一次也已消耗 Token，记账后才判断是否耗尽。
+    if state.reject_count > MAX_RESAMPLES:
+        raise RejectionError(f"已重新采样 {MAX_RESAMPLES} 次，仍未通过检测")
+    return True
+
+
 def _append_index(req: Request, protocol: str, model: str, response: dict,
                   tok_in: int = 0, tok_out: int = 0, success: bool = True,
                   total_attempts: int = 1, error_message: Any = None,
@@ -250,6 +341,24 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
         "status_code": status, "success": success,
         "file": f"data/{ts[:10]}.jsonl", "total_attempts": total_attempts,
     }
+    if CHECK is not None:
+        if hasattr(state, "failed_usage"):
+            index["tok_in"], index["tok_out"] = state.failed_usage
+        # 原来的统计读取 tok_in/out，拒采明细属于这两个总数的子集。
+        if getattr(state, "reject_count", 0):
+            index.update(reject_count=state.reject_count, reject_tok_in=state.reject_tok_in,
+                         reject_tok_out=state.reject_tok_out)
+            index["tok_in"] += state.reject_tok_in
+            index["tok_out"] += state.reject_tok_out
+
+        # 原逻辑将缺失的用量记为 0。只有出现零值时才需要检查上游是否真的报了 0。
+        missing = getattr(state, "usage_missing", 0)
+        if status == 200 and (not tok_in or not tok_out):
+            chunks = response.get("chunks", [response.get("json")])
+            if None in _token_usage(chunks):
+                missing += 1
+        if missing:
+            index["usage_missing"] = missing
     if stream_status:
         index["stream_status"] = stream_status
     if not success:
@@ -321,9 +430,15 @@ async def anthropic_messages(req: Request):
                         r = await client.post(upstream_url, headers=upstream_headers, json=body)
                         last_exception = None
                         if r.status_code == 200:
+                            if CHECK is not None and await _reject(req, r):
+                                # 清空已拒绝的 200 响应，避免后续请求失败时被兜底分支返回。
+                                r = None
+                                continue
                             success = True
                             break
                         logging.warning(f"Attempt {attempt} non-200 (anthropic non-stream): {r.status_code} {r.text[:200]}")
+                    except RejectionError as exc:
+                        return exc.response(req, "anthropic", model, upstream_attempts)
                     except Exception as e:
                         last_exception = e
                         logging.warning(f"Attempt {attempt} upstream error (anthropic non-stream): {e}")
@@ -393,6 +508,9 @@ async def anthropic_messages(req: Request):
                     log_buf = bytearray()
                     try:
                         async with client.stream("POST", upstream_url, headers=retry_headers, json=body) as r:
+                            # 写入流事件或向客户端发送首块之前决定是否重采。
+                            if CHECK is not None and await _reject(req, r):
+                                continue
                             upstream_status = r.status_code
                             up_chunks.append({
                                 "type": "anthropic_passthrough_sse_meta",
@@ -464,6 +582,11 @@ async def anthropic_messages(req: Request):
 
                             return
 
+                    except RejectionError as exc:
+                        # 下游已收到 SSE 响应头，索引记为失败，并通过流内错误事件告知客户端。
+                        upstream_status, log_error = 422, str(exc)
+                        yield f"event: error\ndata: {json.dumps(exc.payload(), ensure_ascii=False)}\n\n".encode()
+                        return
                     except Exception as e:
                         log_error = e
                         if connection_established:
@@ -491,11 +614,7 @@ async def anthropic_messages(req: Request):
         finally:
             log_error = sys.exc_info()[1] or log_error
 
-            # 按完整 SSE 事件合并多行 data；LF、CRLF、CR 均支持，末尾半条事件不解析。
-            sse_text = log_buf.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-            for event in sse_text.split("\n\n")[:-1]:
-                data_part = "\n".join(line[5:].removeprefix(" ") for line in event.split("\n")
-                                      if line == "data" or line.startswith("data:"))
+            for data_part in _sse_data(log_buf):
                 if data_part and data_part != "[DONE]":
                     try:
                         chunk = json.loads(data_part)
@@ -596,9 +715,15 @@ async def openai_chat_completions(req: Request):
                         r = await client.post(upstream_url, headers=upstream_headers, json=body)
                         last_exception = None
                         if r.status_code == 200:
+                            if CHECK is not None and await _reject(req, r):
+                                # 清空已拒绝的 200 响应，避免后续请求失败时被兜底分支返回。
+                                r = None
+                                continue
                             success = True
                             break
                         logging.warning(f"Attempt {attempt} non-200 (openai non-stream): {r.status_code} {r.text[:200]}")
+                    except RejectionError as exc:
+                        return exc.response(req, "openai", model, upstream_attempts)
                     except Exception as e:
                         last_exception = e
                         logging.warning(f"Attempt {attempt} upstream error (openai non-stream): {e}")
@@ -642,6 +767,10 @@ async def openai_chat_completions(req: Request):
             media_type=r.headers.get("content-type", "application/json"),
         )
 
+    # Chat 的用量通常在最后一个独立事件中，Responses 和 Anthropic 不接受该参数。
+    if CHECK is not None and not req.url.path.endswith("/responses"):
+        body["stream_options"] = {"include_usage": True, **(body.get("stream_options") or {})}
+
     # ---- stream SSE (OpenAI SSE pass-through) ----
     async def sse_passthrough() -> AsyncIterator[bytes]:
         up_chunks: List[Any] = []
@@ -669,6 +798,9 @@ async def openai_chat_completions(req: Request):
                     log_buf = bytearray()
                     try:
                         async with client.stream("POST", upstream_url, headers=retry_headers, json=body) as r:
+                            # 写入流事件或向客户端发送首块之前决定是否重采。
+                            if CHECK is not None and await _reject(req, r):
+                                continue
                             upstream_status = r.status_code
                             up_chunks.append({
                                 "type": "openai_passthrough_sse_meta",
@@ -705,6 +837,14 @@ async def openai_chat_completions(req: Request):
 
                             return
 
+                    except RejectionError as exc:
+                        # 下游已收到 SSE 响应头，索引记为失败，并通过流内错误事件告知客户端。
+                        upstream_status, log_error = 422, str(exc)
+                        event = "event: error\n" if is_responses else ""
+                        yield f"{event}data: {json.dumps(exc.payload(), ensure_ascii=False)}\n\n".encode()
+                        if not is_responses:
+                            yield b"data: [DONE]\n\n"
+                        return
                     except Exception as e:
                         log_error = e
                         if connection_established:
@@ -734,12 +874,8 @@ async def openai_chat_completions(req: Request):
         finally:
             log_error = sys.exc_info()[1] or log_error
 
-            # 按完整事件合并 data；Chat 用 [DONE]，Responses 用 response.completed。
-            sse_text = log_buf.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
             stream_done = False
-            for event in sse_text.split("\n\n")[:-1]:
-                data_part = "\n".join(line[5:].removeprefix(" ") for line in event.split("\n")
-                                      if line == "data" or line.startswith("data:"))
+            for data_part in _sse_data(log_buf):
                 if data_part == "[DONE]":
                     if not is_responses:
                         stream_done = True
