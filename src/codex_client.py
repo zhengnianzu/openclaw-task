@@ -269,7 +269,8 @@ class CodexAgent:
             approval_mode=ApprovalMode.deny_all,
             cwd=str(session_cwd),
             developer_instructions=self._defaults.system_prompt,
-            ephemeral=True,
+            # 设为 False 即可恢复 Codex 原生 session 落盘
+            ephemeral=False,
             model=self._defaults.model,
             model_provider=self._defaults.model_provider,
             sandbox=Sandbox.workspace_write,

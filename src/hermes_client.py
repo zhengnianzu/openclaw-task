@@ -310,18 +310,18 @@ class HermesAgent:
             os.environ["HERMES_HOME"] = prev_env
 
     def _enter_workspace_cwd(self) -> Optional[tuple]:
-        """把进程 cwd 切到 agent workspace(即 hermes_home/profile 目录),
-        并设 HERMES_WRITE_SAFE_ROOT 写入围栏。
-        """
+        """把进程 cwd 切到 hermes_home/workspace，并设写入围栏。"""
         if self.hermes_home is None:
             return None
+        workspace = self.hermes_home / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
         prev_cwd = os.getcwd()
-        os.chdir(self.hermes_home)
+        os.chdir(workspace)
         prev_fence = os.environ.get("HERMES_WRITE_SAFE_ROOT")
-        os.environ["HERMES_WRITE_SAFE_ROOT"] = str(self.hermes_home)
+        os.environ["HERMES_WRITE_SAFE_ROOT"] = str(workspace)
         logger.debug(
             "cwd -> workspace: %s (agent=%s prev=%s, write_fence=on)",
-            self.hermes_home, self.agent_name, prev_cwd,
+            workspace, self.agent_name, prev_cwd,
         )
         return (prev_cwd, prev_fence)
 

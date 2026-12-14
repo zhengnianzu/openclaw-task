@@ -214,7 +214,7 @@ def _resp_to_obj(r):  # httpx.Response -> dict
 
 
 def _append_index(req: Request, protocol: str, model: str, response: dict,
-                  tok_in: int = 0, tok_out: int = 0, success: bool = True,
+                  tok_in: int = 0, tok_out: int = 0, tok_cache_read: int = 0, tok_cache_write: int = 0, success: bool = True,
                   total_attempts: int = 1, error_message: Any = None,
                   stream_done: Optional[bool] = None):
     """将本次请求、响应写入小时 JSONL，并追加字节位置索引。"""
@@ -244,6 +244,7 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
         "sandbox_id": SANDBOX_ID,
         "session_id": SANDBOX_ID,
         "provider": state.provider, "model": model, "tok_in": tok_in, "tok_out": tok_out,
+        "tok_cache_read": tok_cache_read, "tok_cache_write": tok_cache_write,
         "status_code": status, "success": success,
         "file": f"data/{ts[:10]}.jsonl", "total_attempts": total_attempts,
     }
@@ -350,6 +351,7 @@ async def anthropic_messages(req: Request):
                 )
 
         tok_in, tok_out = 0, 0
+        usage = {}
         try:
             resp_json = r.json()
             usage = resp_json.get("usage", {})
@@ -357,7 +359,9 @@ async def anthropic_messages(req: Request):
             tok_out = usage.get("output_tokens") or 0
         except Exception:
             pass
-        _append_index(req, "anthropic", model, _resp_to_obj(r), tok_in, tok_out, success=True, total_attempts=upstream_attempts)
+        _append_index(req, "anthropic", model, _resp_to_obj(r), tok_in, tok_out,
+                      usage.get("cache_read_input_tokens") or 0, usage.get("cache_creation_input_tokens") or 0,
+                      success=True, total_attempts=upstream_attempts)
         return Response(
             content=r.content,
             status_code=r.status_code,
@@ -504,7 +508,7 @@ async def anthropic_messages(req: Request):
 
             # 同次遍历读取上游 usage 和 Anthropic 的 message_stop，不估算 Token。
             stream_done = False
-            _tok_in, _tok_out = 0, 0
+            _tok_in, _tok_out, _cache_read, _cache_write = 0, 0, 0, 0
             for _c in up_chunks:
                 if isinstance(_c, dict):
                     stream_done = stream_done or _c.get("type") == "message_stop"
@@ -512,13 +516,15 @@ async def anthropic_messages(req: Request):
                     if _u:
                         _tok_in = ((_u.get("input_tokens") or 0) + (_u.get("cache_creation_input_tokens") or 0) + (_u.get("cache_read_input_tokens") or 0)) or _tok_in
                         _tok_out = _u.get("output_tokens") or _tok_out
+                        _cache_read = _u.get("cache_read_input_tokens") or _cache_read
+                        _cache_write = _u.get("cache_creation_input_tokens") or _cache_write
 
             # 统一分类时保留关闭异常原文；成功与否由协议完成状态决定。
             _append_index(req, "anthropic", model, {
                 "type": "anthropic_passthrough_sse_capture", "chunks": up_chunks,
                 "headers": {"content-type": "text/event-stream"},
                 "status_code": upstream_status,
-            }, _tok_in, _tok_out, success=connection_established,
+            }, _tok_in, _tok_out, _cache_read, _cache_write, success=connection_established,
                 total_attempts=upstream_attempts, error_message=log_error, stream_done=stream_done)
 
     return StreamingResponse(
@@ -625,6 +631,7 @@ async def openai_chat_completions(req: Request):
                 )
 
         tok_in, tok_out = 0, 0
+        usage = {}
         try:
             resp_json = r.json()
             usage = resp_json.get("usage", {})
@@ -632,7 +639,11 @@ async def openai_chat_completions(req: Request):
             tok_out = usage.get("output_tokens") or usage.get("completion_tokens") or 0
         except Exception:
             pass
-        _append_index(req, "openai", model, _resp_to_obj(r), tok_in, tok_out, success=r.status_code < 400, total_attempts=upstream_attempts)
+        details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {}
+        _append_index(req, "openai", model, _resp_to_obj(r), tok_in, tok_out,
+                      usage.get("cache_read_input_tokens") or details.get("cached_tokens") or 0,
+                      usage.get("cache_creation_input_tokens") or 0,
+                      success=r.status_code < 400, total_attempts=upstream_attempts)
         return Response(
             content=r.content,
             status_code=r.status_code,
@@ -753,20 +764,23 @@ async def openai_chat_completions(req: Request):
                         log_error = data_part
 
             # 只读取上游已返回的 usage；客户端关闭时也保留已收到的 Token 用量。
-            _tok_in, _tok_out = 0, 0
+            _tok_in, _tok_out, _cache_read, _cache_write = 0, 0, 0, 0
             for _c in up_chunks:
                 if isinstance(_c, dict):
                     _u = _c.get("usage") or (_c.get("response") or {}).get("usage") or {}
                     if _u:
                         _tok_in = _tok_in or (_u.get("input_tokens") or _u.get("prompt_tokens") or 0)
                         _tok_out = _tok_out or (_u.get("output_tokens") or _u.get("completion_tokens") or 0)
+                        details = _u.get("input_tokens_details") or _u.get("prompt_tokens_details") or {}
+                        _cache_read = _u.get("cache_read_input_tokens") or details.get("cached_tokens") or 0
+                        _cache_write = _u.get("cache_creation_input_tokens") or 0
 
             # 统一分类，正常收尾取消也保留原始诊断信息。
             _append_index(req, "openai", model, {
                 "type": "openai_passthrough_sse_capture", "chunks": up_chunks,
                 "headers": {"content-type": "text/event-stream"},
                 "status_code": upstream_status,
-            }, _tok_in, _tok_out, success=connection_established,
+            }, _tok_in, _tok_out, _cache_read, _cache_write, success=connection_established,
                 total_attempts=upstream_attempts, error_message=log_error, stream_done=stream_done)
 
     return StreamingResponse(
