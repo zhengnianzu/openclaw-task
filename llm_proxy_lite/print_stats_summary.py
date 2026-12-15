@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import argparse
+import unicodedata
 from pathlib import Path
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
@@ -53,6 +54,7 @@ class DataItem(BaseModel):
     input_token_num: int = 0
     output_token_num: int = 0
     reject_count: int = 0
+    reject_fallback: int = 0
     reject_tok_in: int = 0
     reject_tok_out: int = 0
     usage_missing: int = 0
@@ -156,6 +158,7 @@ def _aggregate_index_entries(entries, model_filter, date_start, date_end, status
             item.reject_count += entry["reject_count"]
             item.reject_tok_in += entry.get("reject_tok_in", 0)
             item.reject_tok_out += entry.get("reject_tok_out", 0)
+        item.reject_fallback += int(bool(entry.get("reject_fallback")))
         item.usage_missing += entry.get("usage_missing", 0)
         if is_success:
             if stream_status:
@@ -179,6 +182,28 @@ def _aggregate_index_entries(entries, model_filter, date_start, date_end, status
             errors[reason] = errors.get(reason, 0) + 1
             if entry.get("id"):
                 item.error_examples.setdefault(reason, entry["id"])
+
+
+def _table(headers, rows):
+    """用等宽纯文本排版，中文全角字符占两列，数字靠右。"""
+    def width(text):
+        return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+    cells = [headers, *rows]
+    widths = [max(width(str(v)) for v in col) for col in zip(*cells)]
+    line = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+    lines = [line]
+    for i, row in enumerate(cells):
+        fields = []
+        for value, w in zip(row, widths):
+            text = str(value)
+            pad = " " * (w - width(text))
+            fields.append(pad + text if isinstance(value, int) else text + pad)
+        lines.append("| " + " | ".join(fields) + " |")
+        if i == 0:
+            lines.append(line)
+    lines.append(line)
+    return "\n".join(lines)
 
 
 def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', status: str = '全部', **kwargs) -> dict:
@@ -259,13 +284,15 @@ def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', 
 
     for groups in model_count_data.values():
         for item in groups.values():
-            # 全部拒采时没有成功放行的步骤，仍要汇总上游已生成的用量。
+            # 兼容失败步骤单独记录的拒采用量。
             if not item.count and not item.reject_count:
                 continue
             exclude = {"error_counts", "error_examples"} if item.status == "success" else {"stream_counts"}
             # 旧索引和未开启拒采的任务保持原有 /statistic 响应结构。
             if not item.reject_count:
                 exclude.update(("reject_count", "reject_tok_in", "reject_tok_out"))
+            if not item.reject_fallback:
+                exclude.add("reject_fallback")
             if not item.usage_missing:
                 exclude.add("usage_missing")
             res_data.append(item.model_dump(exclude=exclude))
@@ -292,62 +319,54 @@ def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', 
     total_out = summary_success.total_output + summary_error.total_output
     total = total_in + total_out
 
-    print_log = f"""
-================================================================================
-API 调用统计摘要
-================================================================================
-
-成功调用次数: {summary_success.count}
-失败调用次数: {summary_error.count}
-失败输入 Tokens: {summary_error.total_input}
-失败输出 Tokens: {summary_error.total_output}
-总输入 Tokens: {total_in}
-总输出 Tokens: {total_out}
-总 Tokens: {total}
-"""
-    if rejected:
-        # 耗尽时最后一个候选已计入拒采，失败记录本身不增加采样次数。
+    # Hive 逐行读取这四个“名称: 数值”字段，保留原标签，且每行只放一个。
+    overview = [
+        f"成功调用次数: {summary_success.count}",
+        f"失败调用次数: {summary_error.count}",
+        f"总输入 Tokens: {total_in}",
+        f"总输出 Tokens: {total_out}",
+        f"总 Tokens: {total}",
+    ]
+    fallbacks = sum(d.get("reject_fallback", 0) for d in res_data)
+    tables = ["API 调用统计摘要"]
+    if rejected or fallbacks:
+        # 耗尽放行的最后一轮已经是一次成功调用，不能再算一次拒采。
         samples = summary_success.count + rejected
-        share = f"{(reject_in + reject_out) / total:.2%}" if total else "无可用数据"
-        print_log += f"""
-逐步拒采统计（已计入总量）
-采样次数（成功放行 + 拒采）: {samples}
-拒绝采样次数: {rejected} ({rejected / samples:.2%})
-拒采输入 Tokens: {reject_in}
-拒采输出 Tokens: {reject_out}
-拒采总 Tokens: {reject_in + reject_out}
-非拒采输入 Tokens: {total_in - reject_in}
-非拒采输出 Tokens: {total_out - reject_out}
-非拒采总 Tokens: {total - reject_in - reject_out}
-拒采 Token 占比: {share}
-"""
-    if missing:
-        print_log += f"用量上报不完整的响应次数: {missing}（仅统计上游已返回的用量）\n"
-    print_log += """
-按模型统计:
---------------------------------------------------------------------------------
-"""
-    for key, val in model_count_data.items():
-        if val['success'].count > 0 or val['success'].reject_count:
-            _count = val['success'].count
-            _input_token = val['success'].input_token_num
-            _output_token = val['success'].output_token_num
-            _all_token = _input_token + _output_token
-            print_log += f"""{key}: 成功 {_count} 次, 输入 {_input_token} , 输出 {_output_token}, 总计 {_all_token} tokens"""
-            print_log += '\n'
-            for stream_status, count in val['success'].stream_counts.items():
-                print_log += f"  {count} 次: {stream_status}\n"
-        if val['error'].count > 0:
-            print_log += (f"{key}: 失败 {val['error'].count} 次, 输入 {val['error'].input_token_num}, "
-                          f"输出 {val['error'].output_token_num} tokens\n")
-            for reason, count in val['error'].error_counts.items():
-                print_log += f"  {count} 次: {reason}\n"
-                example = val['error'].error_examples.get(reason)
-                if example:
-                    print_log += f"    示例请求ID: {example}\n"
-    print_log += "--------------------------------------------------------------------------------"
+        sampling = [
+            f"采样次数: {samples}",
+            f"拒绝采样次数: {rejected}",
+            f"拒采率: {rejected / samples:.2%}" if samples else "拒采率: -",
+            f"耗尽放行次数: {fallbacks}",
+            f"拒采 Token 占比: {(reject_in + reject_out) / total:.2%}" if total else "拒采 Token 占比: -",
+        ]
+        tables.append(_table(["调用与用量", "逐步拒采"], zip(overview, sampling)))
+    else:
+        tables.append(_table(["调用与用量"], [(v,) for v in overview]))
 
-    print(print_log)
+    usage = [("成功", summary_success.total_input, summary_success.total_output),
+             ("失败", summary_error.total_input, summary_error.total_output)]
+    if rejected:
+        usage.extend([("其中拒采", reject_in, reject_out),
+                      ("非拒采", total_in - reject_in, total_out - reject_out)])
+    tables.append(_table(["用量分类", "输入 Tokens", "输出 Tokens", "合计 Tokens"],
+                         [(label, tin, tout, tin + tout) for label, tin, tout in usage]))
+    if missing:
+        tables.append(f"用量上报不完整的响应次数: {missing}（仅统计上游已返回的用量）")
+
+    models, details = [], []
+    for data in res_data:
+        name = data["model"]
+        tin, tout = data["input_token_num"], data["output_token_num"]
+        ok = data["status"] == "success"
+        models.append((name, "成功" if ok else "失败", data["count"], tin, tout, tin + tout))
+        for reason, count in data["stream_counts" if ok else "error_counts"].items():
+            example = data.get("error_examples", {}).get(reason, "")
+            details.append((name, "流式" if ok else "失败", " ".join(reason.splitlines()), count, example))
+    if models:
+        tables.append(_table(["模型", "状态", "次数", "输入 Tokens", "输出 Tokens", "合计 Tokens"], models))
+    if details:
+        tables.append(_table(["模型", "类型", "流状态或失败原因", "次数", "示例请求 ID"], details))
+    print("\n\n".join(tables))
     return res
 
 

@@ -11,34 +11,54 @@
 
 ## 编写拒采脚本
 
-启用后，每次模型返回 HTTP 200，网关对完整回复调用一次 `check(request, response)`。检查只用本地规则。被拒的正文和工具调用不会交给客户端，已完成的步骤不会重跑。
+启用后，每次模型返回 HTTP 200，网关对完整回复调用一次 `check(request, response)`。检查只用本地规则。只有实际丢弃的候选对客户端不可见。次数用完时返回最后一轮，包括其中的工具调用。已完成的步骤不会重跑。
 
 ```text
 默认允许重新采样 3 次，首次生成单独计算
 
-第 1 步   放行                         → 执行工具一次
-第 2 步   拒绝 → 拒绝 → 拒绝 → 放行    → 继续第 3 步
-第 3 步   拒绝 → 拒绝 → 拒绝 → 拒绝    → 记录用量，终止当前沙箱任务
+第 1 步   未命中                       → 返回第 1 轮
+第 2 步   命中 → 命中 → 命中 → 未命中  → 正常返回第 4 轮
+第 3 步   命中 → 命中 → 命中 → 命中    → 耗尽放行第 4 轮
+第 4 步   重采额度重新计算
 ```
 
 ### 1. 启用
 
-把 [reject_rule_example.py](reject_rule_example.py) 复制为同目录下的 `reject_rule.py`。保留辅助函数，选择下方一个示例替换 `check`。脚本可读取完整对话，只使用可信代码。
+把 [reject_rule_example.py](reject_rule_example.py) 复制为 `reject_rule.py`，保留辅助函数，按需替换 `check`。网关会执行脚本，脚本可读取完整对话，只使用可信代码。
 
-| 使用方式 | 操作 |
+**Hive 推荐配置**　将规则脚本和原有行为约束放在同一个 Agent 目录。以下是 OBS 桶内的示例结构。
+
+```text
+demo/v1/
+├── agents/
+│   ├── AGENTS.md           # 原有行为约束，可选
+│   └── reject_rule.py      # 网关读取的规则
+└── task_configs/
+    └── task_01.json
+```
+
+| 新建任务实例 | 填写内容 |
 | --- | --- |
-| 随代码下发 | 将 `llm_proxy_lite/reject_rule.py` 打进任务代码包。使用该版本的所有代理任务都会启用规则 |
-| 仅为本批任务启用 | 将脚本单独上传到 OBS，按下例设置 Hive 创建参数。题目 JSON 中的 `input_dir.agent_dir` 保持原值 |
-| 关闭拒采 | 确保代码包和 OBS 下发目录都不含 `reject_rule.py`。可以保留示例文件 |
+| OBS配置 → Agent 目录 | `demo/v1/agents`，已有目录保持原值 |
+| OBS配置 → 用户Config目录 | `demo/v1/task_configs` |
+| 环境变量配置 → 自定义环境变量 | 变量名 `REJECT_RULE_PATH`，值 `agents/reject_rule.py` |
+| 高级配置 → 启动本地代理 | 开启，选择支持 `REJECT_RULE_PATH` 的代码版本 |
 
-例如脚本的桶内路径为 `demo/v1/llm_proxy_lite/reject_rule.py`，创建实例时填写目录路径。若 `agent_dir` 已用于其他材料，优先随代码下发，避免覆盖原配置。
+Hive 下载整个 Agent 目录到沙箱的任务代码根目录。环境变量只填**下载后的相对文件路径**，省略 OBS 桶名和批次前缀。例如原目录是 `demo/v1/prompts`，就填 `prompts/reject_rule.py`。保留题目 JSON 的 `input_dir.agent_dir` 和 `agents[].config`，无需把 Python 脚本加入行为约束或技能列表。
+
+通过 API 创建实例时，将以下字段合入请求体，保留已有的其他环境变量。
 
 ```json
 {
   "proxy_enable": true,
-  "agent_dir": "demo/v1/llm_proxy_lite"
+  "agent_dir": "demo/v1/agents",
+  "extra_envs": [
+    {"name": "REJECT_RULE_PATH", "value": "agents/reject_rule.py"}
+  ]
 }
 ```
+
+**加载顺序**　指定 `REJECT_RULE_PATH` 时只加载该文件。路径越界、文件缺失或缺少 `check` 函数时网关启动报错。未指定或留空时仅加载原有的 `llm_proxy_lite/reject_rule.py`，兼容随代码包下发和旧版 OBS 配置。该文件也不存在时关闭拒采，`agents/` 中的脚本不会自动执行。
 
 ### 2. 写判断条件
 
@@ -46,7 +66,7 @@
 
 | 接口 | 含义 |
 | --- | --- |
-| `True` | 丢弃候选，使用相同请求重采当前步骤。次数耗尽时终止任务 |
+| `True` | 请求重采当前步骤。有剩余额度时丢弃本轮并再次请求，否则返回本轮 |
 | `False` | 放行候选。只有工具调用时正文可能为空 |
 | `request` | 发给模型的请求体副本。Messages 和 Chat 的历史在 `messages`，Responses 通常用 `input` |
 | `response` | 完整响应字节。非流式为 JSON，流式为 SSE |
@@ -74,9 +94,9 @@ def check(request: dict, response: bytes) -> bool:
     return any(code not in valid for code in re.findall(r"ORD-[0-9]+", text))
 ```
 
-**示例 C　拦截指定工具（Anthropic Messages）**
+**示例 C　对指定工具请求重采（Anthropic Messages）**
 
-以下示例按工具名称匹配。请根据任务实际使用的工具清单调整。
+以下示例按工具名称匹配。最后一轮仍可能执行该工具。需要禁止某项操作时，请使用工具权限控制。
 
 ```python
 def check(request: dict, response: bytes) -> bool:
@@ -117,19 +137,33 @@ print("自测通过")
 | 关注点 | 行为 |
 | --- | --- |
 | 重复阈值 | `times=4` 表示正文末尾连续重复四遍时拒绝，与重采次数无关 |
-| 重采上限 | 网关环境变量 `REJECT_MAX_RESAMPLES` 默认 3，可设 0～19。设为 0 时首次拒绝就终止。首次请求、重采和网络重试合计最多 20 次 |
-| 流式首包 | 开启规则后先收完整个候选，再把通过的 SSE 发给客户端。关闭时沿用原有转发方式 |
-| 拒采耗尽 | 任一步耗尽，当前沙箱任务失败，后续请求被拦截。同一 Hive 实例的其他沙箱继续运行 |
-| 错误处理 | 普通请求返回 422，已开始的 SSE 返回流内错误。脚本异常或未返回布尔值时报告“拒采脚本执行失败”，不触发耗尽标志 |
+| 重采上限 | 网关环境变量 `REJECT_MAX_RESAMPLES` 默认 3，可设 0～19。设为 0 时直接返回首次结果。首次请求、重采和网络重试合计最多 20 次 |
+| 流式首包 | 开启规则后先收完整个候选，再把选中的 SSE 发给客户端。关闭时沿用原有转发方式 |
+| 拒采耗尽 | 最后一轮仍命中规则且无法再试时，原样返回本轮并记录 `reject_fallback=true`。后续请求互不影响 |
+| 错误处理 | 脚本抛出异常或返回非布尔值时，普通请求返回 422，已开始的 SSE 返回流内错误。上游网络错误沿用原有重试逻辑 |
 | Token | `logs_proxy/proxy_summary.txt` 的总量已包含拒采。模型未返回完整用量时，索引中的 `usage_missing` 记录缺失次数 |
 
+假设每轮输入 100、输出 9，四轮都命中规则。前三轮丢弃，第四轮返回。下表节选自 `logs_proxy/proxy_summary.txt`，成功用量已经包含前三轮。
+
 ```text
-# 假设每次输入 100、输出 9，四次全部拒绝
-成功调用次数: 0
-失败调用次数: 1
-总 Tokens: 436
-拒绝采样次数: 4 (100.00%)
-拒采总 Tokens: 436
++--------------------+-------------------------+
+| 调用与用量         | 逐步拒采                |
++--------------------+-------------------------+
+| 成功调用次数: 1    | 采样次数: 4             |
+| 失败调用次数: 0    | 拒绝采样次数: 3         |
+| 总输入 Tokens: 400 | 拒采率: 75.00%          |
+| 总输出 Tokens: 36  | 耗尽放行次数: 1         |
+| 总 Tokens: 436     | 拒采 Token 占比: 75.00% |
++--------------------+-------------------------+
+
++----------+-------------+-------------+-------------+
+| 用量分类 | 输入 Tokens | 输出 Tokens | 合计 Tokens |
++----------+-------------+-------------+-------------+
+| 成功     |         400 |          36 |         436 |
+| 失败     |           0 |           0 |           0 |
+| 其中拒采 |         300 |          27 |         327 |
+| 非拒采   |         100 |           9 |         109 |
++----------+-------------+-------------+-------------+
 ```
 
 ## 本地启动
@@ -151,8 +185,6 @@ print("自测通过")
 python llm_proxy_lite/app.py --config llm_proxy_lite/proxy_config.json
 ```
 
-启用拒采后，同一网关进程的所有端口共享终止状态。独立任务请分别启动网关。拒采耗尽后，重启网关再跑新任务。
-
 ## 转发与协议
 
 下表描述关闭拒采时的流式转发行为。开启后，三种协议都要先收齐本次回复再检查。
@@ -173,7 +205,6 @@ python llm_proxy_lite/app.py --config llm_proxy_lite/proxy_config.json
 
 ```text
 logs_proxy/
-├── rejection_exhausted      # 仅拒采耗尽后生成，通知任务执行器退出
 ├── proxy_summary.txt        # Hive 任务结束时生成
 └── traj/
     ├── index.jsonl          # 请求索引与用量
@@ -184,11 +215,12 @@ logs_proxy/
 | --- | --- |
 | `id`、`session_id`、`provider` | 定位单次请求、沙箱和供应商 |
 | `file`、`offset`、`length` | 从 `traj/` 下的文件按字节位置读取对应正文，长度包含换行符 |
-| `req`、`res` | 请求与响应，流式响应含已读取的事件。拒绝的候选正文不入轨迹。分享前请对请求头和正文脱敏 |
-| `total_attempts`、`reject_count` | 实际请求模型的次数和被拒绝的次数。未发生拒采时省略 `reject_count` |
+| `req`、`res` | 请求与响应，流式响应含已读取的事件。只保留交付的候选正文。分享前请对请求头和正文脱敏 |
+| `total_attempts`、`reject_count` | 实际请求模型的次数和丢弃候选的次数。未丢弃时省略 `reject_count` |
+| `reject_fallback` | 仅在耗尽放行时记录。最后一轮计入正常返回，Token 只统计一次 |
 | `tok_in`、`tok_out` | 已计入拒采用量。拒采明细为 `reject_tok_in`、`reject_tok_out` |
 
-失败步骤含拒采时，索引会单独写入一行 `record_type=rejected_usage`，通过 `parent_id` 关联失败步骤。**统计调用次数时跳过该行，统计 Token 时保留。** Hive 的成功调用数可能因此多一条，任务仍为失败。
+如果已经丢弃过候选，随后因网络或脚本等错误导致该步骤失败，索引会单独写入一行 `record_type=rejected_usage`，通过 `parent_id` 关联失败步骤。**统计调用次数时跳过该行，统计 Token 时保留。** Hive 的成功调用数可能因此多一条。正常耗尽放行只写一条请求索引。
 
 在网关启动目录运行统计脚本，可按模型、日期和成败筛选。脚本兼容旧版索引。
 

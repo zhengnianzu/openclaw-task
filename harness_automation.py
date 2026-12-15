@@ -750,23 +750,6 @@ class HarnessAutomation:
 # 主入口函数
 # ============================================================================
 
-async def _run_until_rejection(automation: HarnessAutomation):
-    """代理在独立进程中运行，拒采耗尽时中断客户端内部的重试和退避等待。"""
-    stop = Path("logs_proxy/rejection_exhausted")
-    task = asyncio.create_task(automation.run())
-    try:
-        while not stop.is_file():
-            if task.done():
-                return task.result()
-            await asyncio.wait({task}, timeout=0.2)
-        raise RuntimeError("拒采次数已耗尽，终止当前任务")
-    finally:
-        # 等待客户端的异步清理完成，再由 main 的 finally 生成任务统计。
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-
 async def main(
     config_file: Optional[str] = None,
     config_dict: Optional[Dict] = None,
@@ -789,10 +772,7 @@ async def main(
 
     automation = HarnessAutomation(config)
     try:
-        if (PROJECT_ROOT / "llm_proxy_lite/reject_rule.py").is_file():
-            results = await _run_until_rejection(automation)
-        else:
-            results = await automation.run()
+        results = await automation.run()
     except Exception:
         logger.exception("任务执行过程中出现异常,仍将执行统计兜底")
         raise
