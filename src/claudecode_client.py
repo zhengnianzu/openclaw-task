@@ -910,7 +910,10 @@ def make_claudecode_get_agent(
             if workspace_manager is not None
             else None
         )
-        return client.get_agent(agent_name, session_name, cwd=cwd)
+        # 主任务由 execute_with_retry 统一等待恢复，关闭 Claude CLI 的内置重试。
+        return client.get_agent(
+            agent_name, session_name, cwd=cwd, env={"CLAUDE_CODE_MAX_RETRIES": "0"},
+        )
 
     return get_agent
 
