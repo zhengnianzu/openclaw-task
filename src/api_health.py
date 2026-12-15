@@ -68,12 +68,15 @@ async def wait_for_api(config: AgentModelConfig, *, deadline: float, bearer: boo
         headers["Authorization"] = f"Bearer {config.api_key}"
 
     logger.warning("模型 API 调用失败，开始轮询恢复，模型=%s", config.model)
+    started_at = time.monotonic()
+    polls = 0
     async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_SECONDS, trust_env=False) as client:
         while (remaining := deadline - time.monotonic()) > 0:
             await asyncio.sleep(min(POLL_INTERVAL_SECONDS, remaining))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            polls += 1
             try:
                 response = await asyncio.wait_for(
                     client.post(f"{base}/v1/{path}", headers=headers, json=body),
@@ -85,6 +88,13 @@ async def wait_for_api(config: AgentModelConfig, *, deadline: float, bearer: boo
             if not isinstance(data, dict) or data.get("error"):
                 continue
             if isinstance(data.get(field), list) and data[field] and time.monotonic() < deadline:
-                logger.info("模型 API 恢复，继续执行")
+                logger.info(
+                    "模型 API 恢复，模型=%s，轮询 %d 次，等待 %.1f 秒，HTTP %d",
+                    config.model, polls, time.monotonic() - started_at, response.status_code,
+                )
                 return True
+    logger.warning(
+        "模型 API 等待超时，模型=%s，轮询 %d 次，等待 %.1f 秒",
+        config.model, polls, time.monotonic() - started_at,
+    )
     return False

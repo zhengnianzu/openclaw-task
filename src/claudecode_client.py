@@ -859,6 +859,8 @@ def make_claudecode_execute_with_retry(client: ClaudecodeClient):
                 if result.success and result.content:
                     # stop_reason 非 "complete" 说明本轮被截断/异常返回,标 incomplete
                     evidence_incomplete = (result.stop_reason or "complete") != "complete"
+                    if deadline is not None:
+                        logger.info("原任务请求成功，agent=%s，session=%s", agent.agent_name, agent.session_name)
                     return result, evidence_incomplete
                 if not result.success:
                     raise ClaudecodeError(
@@ -877,6 +879,11 @@ def make_claudecode_execute_with_retry(client: ClaudecodeClient):
                         deadline = deadline or time.monotonic() + API_WAIT_SECONDS
                         if not await wait_for_api(config, deadline=deadline, bearer=bearer):
                             raise ClaudecodeError("模型 API 等待恢复超时") from e
+                        logger.info(
+                            "重新发起原任务请求，模型=%s，agent=%s，session=%s",
+                            config.model, agent.agent_name, agent.session_name,
+                        )
+                        logger.info("[Q] %s", query_text)
                         continue
                     logger.warning("缺少模型服务地址或模型名，无法探测，按普通错误重试")
                 if attempt >= EXECUTION_MAX_ATTEMPTS:

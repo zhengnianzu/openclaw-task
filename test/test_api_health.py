@@ -74,7 +74,14 @@ class ApiRecoveryTest(unittest.IsolatedAsyncioTestCase):
             httpx.Response(200, json={"error": "busy"}), httpx.Response(200, json={"content": []}),
             self.ready,
         ]
-        result, _ = await self.execute(self.agent, "private request", None)
+        with self.assertLogs("harness_automation", level="INFO") as logs:
+            result, _ = await self.execute(self.agent, "private request", None)
+        self.assertIn("轮询 6 次，等待 360.0 秒，HTTP 200", logs.output[-4])
+        self.assertIn("重新发起原任务请求，模型=test-model，agent=main，session=session", logs.output[-3])
+        self.assertEqual(logs.records[-2].getMessage(), "[Q] private request")
+        self.assertIn("原任务请求成功", logs.output[-1])
+        self.assertEqual(str(logs.output).count("private request"), 1)
+        self.assertNotIn("test-token", str(logs.output))
         self.assertIs(result, self.done)
         self.assertEqual(self.now, 6 * 60)
         self.assertEqual(self.agent.execute.await_count, 2)
@@ -121,8 +128,11 @@ class ApiRecoveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_shared_deadline(self):
         self.agent.execute.side_effect = [self.failed, self.failed]
         self.post.side_effect = [self.ready] + [httpx.Response(503)] * 360
-        with self.assertRaisesRegex(cc.ClaudecodeError, "等待恢复超时"):
-            await self.execute(self.agent, "query", None)
+        with self.assertLogs("harness_automation", level="INFO") as logs:
+            with self.assertRaisesRegex(cc.ClaudecodeError, "等待恢复超时"):
+                await self.execute(self.agent, "query", None)
+        self.assertIn("模型 API 等待超时", logs.output[-1])
+        self.assertNotIn("原任务请求成功", str(logs.output))
         self.assertEqual(self.now, 6 * 3600)
         self.assertEqual(self.agent.execute.await_count, 2)
 
