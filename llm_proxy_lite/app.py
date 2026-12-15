@@ -1,6 +1,5 @@
 import os
 import json
-import re
 import httpx
 import asyncio
 import logging
@@ -200,78 +199,19 @@ def _ssl_verify() -> bool:
     return os.getenv("SSL_VERIFY", "true").lower() != "false"
 
 
-# 用原模型请求判断上游是否恢复，拒采重发不等待。
-RETRYABLE_STATUS_CODES = {
-    406,  # 无法提供客户端可接受的响应格式，项目沿用上游限流处理
-    408,  # 请求超时
-    429,  # 请求过多，触发限流
-    500,  # 服务器内部错误
-    502,  # 网关收到无效的上游响应
-    503,  # 服务暂时不可用
-    504,  # 网关等待上游响应超时
-}
-RETRY_WAIT_SECONDS = 10  # 仅在还有重试机会时等待，最后一次失败直接返回。
+# -----------------------------
+# Rate limit helpers
+# -----------------------------
+# 所有需要视为「限流且可重试」的上游状态码，统一维护在这里，便于后续扩展（如再加入 503 等）
+RATE_LIMIT_STATUS_CODES = {406, 429}
 
 
-async def _wait_after_serper_error(body: dict) -> None:
-    """只检查末尾这批工具结果，避免历史错误和模型重采重复触发等待。"""
-    messages = body.get("messages") or body.get("input")
-    if not isinstance(messages, list):
-        return
-
-    # Chat、Responses 和 Anthropic 分别用不同的字段关联调用与结果。
-    results, calls = [], {}
-    for msg in reversed(messages):
-        if not isinstance(msg, dict):
-            break
-        # Claude Code 可能在工具结果后追加 system 消息（如剩余 token 数）。
-        if msg.get("role") == "system":
-            continue
-        if msg.get("type") == "function_call" and results and msg.get("call_id"):
-            calls[msg["call_id"]] = msg
-        elif calls:
-            break
-        elif msg.get("role") == "tool" or msg.get("type") == "function_call_output":
-            results.append(msg)
-        elif msg.get("role") == "user" and isinstance(msg.get("content"), list) and not results:
-            results = [b for b in msg["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
-            if not results:
-                return
-        elif msg.get("role") == "assistant" and results:
-            blocks = msg.get("tool_calls") or msg.get("content")
-            if isinstance(blocks, list):
-                calls = {b["id"]: b for b in blocks if isinstance(b, dict) and b.get("id")}
-            break
-        else:
-            break
-
-    for result in results:
-        call_id = result.get("tool_call_id") or result.get("call_id") or result.get("tool_use_id")
-        output = result.get("output", result.get("content", ""))
-        if isinstance(output, list):
-            output = "\n".join(str(b.get("text", "")) for b in output if isinstance(b, dict))
-        if not isinstance(output, str):
-            continue
-        # bash 等通用工具需通过命令识别技能，不能只看退出码。
-        call = calls.get(call_id, {})
-        tool = call.get("function") or call
-        name = tool.get("name") or result.get("name")
-        args = tool.get("arguments") or tool.get("input")
-        if name or args:
-            if not re.search(r"serper", f"{name} {args}", re.I):
-                continue
-        elif not re.search(r"_serper_post|Serper HTTP", output, re.I):
-            continue
-        # 成功结果里的网页正文也可能提到限流或超时。
-        if re.search(r'"(?:organic|results)"\s*:|No results found|'
-                     r'HTTP\s*40[0134]\b|invalid or expired API key', output, re.I):
-            continue
-        if re.search(r"HTTP\s*(?:408|429|500|502|503|504)\b|rate[_ ]?limit(?:ed|[_ ]?exceeded|error)?\b|too many requests|"
-                     r"timed out|TimeoutError|ETIMEDOUT|(?:API|gateway|request|read|connect|write|pool)[_ ]?timeout|service unavailable|bad gateway|"
-                     r"internal server error|请求超时|限流|服务(?:暂时)?不可用|服务异常", output, re.I):
-            logging.warning("Serper 限流、超时或服务异常，等待 30 秒后继续")
-            await asyncio.sleep(30)
-            return
+def is_rate_limit_status(status_code: int) -> bool:
+    """
+    判断上游响应码是否属于「限流/可重试」错误。
+    所有调用处统一依赖本函数，而不是直接写死 (406, 429)。
+    """
+    return status_code in RATE_LIMIT_STATUS_CODES
 
 
 # -----------------------------
@@ -470,7 +410,6 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
 async def anthropic_messages(req: Request):
     """anthropic透传"""
     body = await req.json()
-    await _wait_after_serper_error(body)
     # 沙箱级会话标识：整条链路（body.metadata + 上游请求头）统一用同一个 id
     _apply_session_tag(body)
     stream = bool(body.get("stream", False))
@@ -531,17 +470,14 @@ async def anthropic_messages(req: Request):
                             success = True
                             break
                         logging.warning(f"Attempt {attempt} non-200 (anthropic non-stream): {r.status_code} {r.text[:200]}")
-                        if r.status_code not in RETRYABLE_STATUS_CODES:
-                            break  # 参数或凭证错误等直接返回上游响应。
                     except RejectionError as exc:
                         return exc.response(req, "anthropic", model, upstream_attempts)
-                    except httpx.TransportError as e:
-                        r = None  # 本次未拿到响应，避免误返回上一次的 HTTP 错误。
+                    except Exception as e:
                         last_exception = e
                         logging.warning(f"Attempt {attempt} upstream error (anthropic non-stream): {e}")
 
                     if attempt < MAX_RETRIES - 1:
-                        await asyncio.sleep(RETRY_WAIT_SECONDS)
+                        await asyncio.sleep(0.5)
                         x_auth_token = await get_x_auth_token(req)
                         upstream_headers = build_upstream_headers(x_auth_token, model, req)
         except Exception as e:
@@ -615,19 +551,20 @@ async def anthropic_messages(req: Request):
                                 "headers": dict(r.headers),
                             })
 
-                            # 暂时性错误只记入日志，避免客户端提前收到错误事件。
-                            if r.status_code in RETRYABLE_STATUS_CODES:
+                            if is_rate_limit_status(r.status_code):
                                 err = await r.aread()
                                 last_retry_err_text = err.decode("utf-8", errors="replace")
                                 last_retry_status = r.status_code
                                 log_error = last_retry_err_text
                                 up_chunks.append({"type": "error_body", "body": last_retry_err_text})
-                                logging.warning(f"Attempt {attempt} retryable HTTP error (anthropic stream): {r.status_code}")
+                                logging.warning(f"Attempt {attempt} rate limit (anthropic stream): {r.status_code}")
                                 if attempt < MAX_RETRIES - 1:
-                                    await asyncio.sleep(RETRY_WAIT_SECONDS)
+                                    await asyncio.sleep(0.5)
                                     retry_token = await get_x_auth_token(req)
                                     retry_headers = build_upstream_headers(retry_token, model, req)
                                 continue
+
+                            connection_established = True
 
                             if r.status_code >= 400:
                                 err = await r.aread()
@@ -656,8 +593,7 @@ async def anthropic_messages(req: Request):
                                             if data_part and data_part != "[DONE]":
                                                 try:
                                                     if json.loads(data_part).get("type") == "message_start":
-                                                        # 从这里开始向客户端发送内容，断流后重发会重复输出。
-                                                        connection_established = committed = True
+                                                        committed = True
                                                         yield bytes(raw_buf)
                                                         raw_buf = bytearray()
                                                         break
@@ -669,7 +605,7 @@ async def anthropic_messages(req: Request):
                                     logging.warning(f"Attempt {attempt} no message_start in SSE (anthropic stream), retrying")
                                     connection_established = False
                                     up_chunks.clear()
-                                    await asyncio.sleep(RETRY_WAIT_SECONDS)
+                                    await asyncio.sleep(0.5)
                                     retry_token = await get_x_auth_token(req)
                                     retry_headers = build_upstream_headers(retry_token, model, req)
                                     continue
@@ -684,7 +620,7 @@ async def anthropic_messages(req: Request):
                         upstream_status, log_error = 422, str(exc)
                         yield f"event: error\ndata: {json.dumps(exc.payload(), ensure_ascii=False)}\n\n".encode()
                         return
-                    except httpx.TransportError as e:
+                    except Exception as e:
                         log_error = e
                         if connection_established:
                             logging.warning(f"Stream interrupted (anthropic stream): {e}")
@@ -692,7 +628,7 @@ async def anthropic_messages(req: Request):
                         last_exception = e
                         logging.warning(f"Attempt {attempt} upstream error (anthropic stream): {e}")
                         if attempt < MAX_RETRIES - 1:
-                            await asyncio.sleep(RETRY_WAIT_SECONDS)
+                            await asyncio.sleep(0.5)
                             retry_token = await get_x_auth_token(req)
                             retry_headers = build_upstream_headers(retry_token, model, req)
 
@@ -758,7 +694,6 @@ async def openai_chat_completions(req: Request):
       - stream: upstream OpenAI SSE pass-through
     """
     body = await req.json()
-    await _wait_after_serper_error(body)
     # 沙箱级会话标识：整条链路（body.metadata + 上游请求头）统一用同一个 id
     _apply_session_tag(body)
     stream = bool(body.get("stream", False))
@@ -819,17 +754,14 @@ async def openai_chat_completions(req: Request):
                             success = True
                             break
                         logging.warning(f"Attempt {attempt} non-200 (openai non-stream): {r.status_code} {r.text[:200]}")
-                        if r.status_code not in RETRYABLE_STATUS_CODES:
-                            break  # 参数或凭证错误等直接返回上游响应。
                     except RejectionError as exc:
                         return exc.response(req, "openai", model, upstream_attempts)
-                    except httpx.TransportError as e:
-                        r = None  # 本次未拿到响应，避免误返回上一次的 HTTP 错误。
+                    except Exception as e:
                         last_exception = e
                         logging.warning(f"Attempt {attempt} upstream error (openai non-stream): {e}")
 
                     if attempt < MAX_RETRIES - 1:
-                        await asyncio.sleep(RETRY_WAIT_SECONDS)
+                        await asyncio.sleep(0.5)
                         x_auth_token = await get_x_auth_token(req)
                         upstream_headers = build_upstream_headers(x_auth_token, model, req)
         except Exception as e:
@@ -908,19 +840,20 @@ async def openai_chat_completions(req: Request):
                                 "headers": dict(r.headers),
                             })
 
-                            # 暂时性错误只记入日志，避免客户端提前收到错误事件。
-                            if r.status_code in RETRYABLE_STATUS_CODES:
+                            if is_rate_limit_status(r.status_code):
                                 err = await r.aread()
                                 last_retry_err_text = err.decode("utf-8", errors="replace")
                                 last_retry_status = r.status_code
                                 log_error = last_retry_err_text
                                 up_chunks.append({"type": "error_body", "body": last_retry_err_text})
-                                logging.warning(f"Attempt {attempt} retryable HTTP error (openai stream): {r.status_code}")
+                                logging.warning(f"Attempt {attempt} rate limit (openai stream): {r.status_code}")
                                 if attempt < MAX_RETRIES - 1:
-                                    await asyncio.sleep(RETRY_WAIT_SECONDS)
+                                    await asyncio.sleep(0.5)
                                     retry_token = await get_x_auth_token(req)
                                     retry_headers = build_upstream_headers(retry_token, model, req)
                                 continue
+
+                            connection_established = True
 
                             if r.status_code >= 400:
                                 err = await r.aread()
@@ -932,8 +865,6 @@ async def openai_chat_completions(req: Request):
 
                             async for raw in r.aiter_bytes():
                                 log_buf.extend(raw)
-                                # 首块发出前允许重试，发出后断流则停止，避免重复输出。
-                                connection_established = True
                                 yield raw
 
                             return
@@ -946,7 +877,7 @@ async def openai_chat_completions(req: Request):
                         if not is_responses:
                             yield b"data: [DONE]\n\n"
                         return
-                    except httpx.TransportError as e:
+                    except Exception as e:
                         log_error = e
                         if connection_established:
                             logging.warning(f"Stream interrupted (openai stream): {e}")
@@ -954,7 +885,7 @@ async def openai_chat_completions(req: Request):
                         last_exception = e
                         logging.warning(f"Attempt {attempt} upstream error (openai stream): {e}")
                         if attempt < MAX_RETRIES - 1:
-                            await asyncio.sleep(RETRY_WAIT_SECONDS)
+                            await asyncio.sleep(0.5)
                             retry_token = await get_x_auth_token(req)
                             retry_headers = build_upstream_headers(retry_token, model, req)
 
