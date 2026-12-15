@@ -641,7 +641,8 @@ class TaichuClient:
             )
         self.paths = replace(self.paths, cli=resolved)
         manifest_path = Path(r"C:\tools\tools.json" if _IS_WINDOWS else "/tools/tools.json")
-        if os.environ.get("IMAGE_READING") == "on":
+        image_reading = os.environ.get("IMAGE_READING", "off").strip().lower() == "on"
+        if image_reading:
             try:
                 json.loads(manifest_path.read_text(encoding="utf-8"))["tools"]
             except (OSError, ValueError, KeyError, TypeError) as error:
@@ -654,16 +655,17 @@ class TaichuClient:
             # 文件，CLI 启动校验会失败（exit=9 EVIDENCE_UNAVAILABLE）。
             output_manifest = manifest_path
         else:
-            output_manifest = self.paths.config_file.parent / "tools.json"
-            output_manifest.write_text(
-                json.dumps({"version": 1, "tools": []}) + "\n", encoding="utf-8")
-        # 主配置 + per-agent 配置统一注入 tool_manifest：主配置 .taichu.json 不匹配
+            output_manifest = None
+        # 主配置 + per-agent 配置统一处理 tool_manifest：主配置 .taichu.json 不匹配
         # .taichu.*.json glob，而 main agent 常无 per-agent 配置，此时 CLI 以主配置
         # 启动——漏注会导致 IMAGE_READING=on 但工具一个都不装载（path_count=0）。
         for config_path in [self.paths.config_file,
                             *self.paths.config_file.parent.glob(".taichu.*.json")]:
             config = json.loads(config_path.read_text(encoding="utf-8"))
-            config["tool_manifest"] = str(output_manifest)
+            if output_manifest is None:
+                config.pop("tool_manifest", None)
+            else:
+                config["tool_manifest"] = str(output_manifest)
             config_path.write_text(
                 json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
