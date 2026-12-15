@@ -15,11 +15,15 @@ POLL_INTERVAL_SECONDS = 60
 PROBE_TIMEOUT_SECONDS = 20
 
 
+def _is_service_status(code: int) -> bool:
+    # 请求格式、请求体过大和参数校验失败无法靠等待恢复。
+    return 400 <= code < 600 and code not in (400, 413, 422)
+
+
 def is_api_error(error: str, *, status_code: int | None = None, error_type: str | None = None) -> bool:
     """优先看 HTTP 状态码，再看 SDK 错误类型，缺少有效分类时才匹配文本。"""
     if status_code is not None:
-        # 请求格式、请求体过大和参数校验失败无法靠等待恢复。
-        return 400 < status_code < 600 and status_code not in (413, 422)
+        return _is_service_status(status_code)
     if error_type in ("authentication_failed", "billing_error", "rate_limit", "server_error"):
         return True
     if error_type == "invalid_request":
@@ -37,7 +41,21 @@ def is_api_error(error: str, *, status_code: int | None = None, error_type: str 
         return True
     if re.search(r"invalid_request|context_length_exceeded|prompt is too long|request (?:entity )?too large", error, re.I):
         return False
-    return bool(re.search(r"\bapi[ _]error\b|(?:http(?: error)?|status code)[:\s]+[45]\d\d\b", error, re.I))
+    match = re.search(r"\b(?:api[ _]error|http(?: error)?|status code)[:\s]+([45]\d\d)\b", error, re.I)
+    if match:
+        return _is_service_status(int(match[1]))
+    return bool(re.search(r"\bapi[ _]error\b", error, re.I))
+
+
+def _has_model_output(data, field: str) -> bool:
+    """兼容网关可能用 HTTP 200 返回失败状态或空占位块。"""
+    if not isinstance(data, dict) or data.get("error") or data.get("status") in ("failed", "cancelled"):
+        return False
+    items = data.get(field)
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and item and item.get("type") != "error" and not item.get("error")
+        for item in items
+    )
 
 
 async def wait_for_api(config: AgentModelConfig, *, deadline: float, bearer: bool = False) -> bool:
@@ -85,9 +103,7 @@ async def wait_for_api(config: AgentModelConfig, *, deadline: float, bearer: boo
                 data = response.json() if response.is_success else None
             except (httpx.RequestError, asyncio.TimeoutError, ValueError):
                 continue
-            if not isinstance(data, dict) or data.get("error"):
-                continue
-            if isinstance(data.get(field), list) and data[field] and time.monotonic() < deadline:
+            if _has_model_output(data, field) and time.monotonic() < deadline:
                 logger.info(
                     "模型 API 恢复，模型=%s，轮询 %d 次，等待 %.1f 秒，HTTP %d",
                     config.model, polls, time.monotonic() - started_at, response.status_code,

@@ -67,6 +67,34 @@ class ApiRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(check("HTTP 503", error_type="unknown"))
         self.assertTrue(check("connection refused"))
 
+    def test_text_status_matches_structured_status(self):
+        for status in (400, 401, 413, 422, 429, 503):
+            for prefix in ("API Error: ", "HTTP ", "status code: "):
+                with self.subTest(status=status, prefix=prefix):
+                    self.assertEqual(
+                        api_health.is_api_error(f"{prefix}{status}"),
+                        api_health.is_api_error("", status_code=status),
+                    )
+
+    def test_cli_retries_disabled_only_for_main_tasks(self):
+        client = cc.ClaudecodeClient()
+        client.register_agent_defaults("main", env={"ANTHROPIC_MODEL": "test-model"})
+        agent = cc.make_claudecode_get_agent(client)("main", "session")
+        self.assertEqual(agent._build_options().env["CLAUDE_CODE_MAX_RETRIES"], "0")
+        self.assertEqual(agent._build_options().env["ANTHROPIC_MODEL"], "test-model")
+        self.assertNotIn("CLAUDE_CODE_MAX_RETRIES", client.get_agent("evaluator", "eval")._build_options().env)
+
+    async def test_failed_or_placeholder_output_keeps_polling(self):
+        self.post.side_effect = [
+            httpx.Response(200, json={"content": [{}]}),
+            httpx.Response(200, json={"content": [{"type": "error", "text": "unavailable"}]}),
+            httpx.Response(200, json={"status": "failed", "content": [{"text": "failed"}]}),
+            self.ready,
+        ]
+        config = AgentModelConfig(api="anthropic-messages", model="m", base_url="https://model.test")
+        self.assertTrue(await api_health.wait_for_api(config, deadline=300))
+        self.assertEqual(self.post.await_count, 4)
+
     async def test_probe_only_after_failure_then_retry(self):
         self.agent.execute.side_effect = [self.failed, self.done]
         self.post.side_effect = [
