@@ -174,6 +174,13 @@ def _ssl_verify() -> bool:
     return os.getenv("SSL_VERIFY", "true").lower() != "false"
 
 
+def _non_stream_limits(req: Request) -> tuple[int, float]:
+    """返回上游尝试次数和超时秒数。健康探测由客户端定时发起，网关不再重试。"""
+    if req.headers.get("X-OpenClaw-Health-Probe") == "1":
+        return 1, 20.0
+    return MAX_RETRIES, 500.0
+
+
 # -----------------------------
 # Rate limit helpers
 # -----------------------------
@@ -305,6 +312,7 @@ async def anthropic_messages(req: Request):
 
     # ---- non-stream ----
     if not stream:
+        max_attempts, timeout = _non_stream_limits(req)
         r = None
         last_exception = None
         success = False
@@ -312,10 +320,10 @@ async def anthropic_messages(req: Request):
         try:
             async with httpx.AsyncClient(
                     verify=verify,
-                    timeout=httpx.Timeout(500.0),
+                    timeout=httpx.Timeout(timeout),
                     trust_env=TRUST_ENV,
             ) as client:
-                for attempt in range(MAX_RETRIES):
+                for attempt in range(max_attempts):
                     upstream_attempts += 1
                     try:
                         r = await client.post(upstream_url, headers=upstream_headers, json=body)
@@ -328,7 +336,7 @@ async def anthropic_messages(req: Request):
                         last_exception = e
                         logging.warning(f"Attempt {attempt} upstream error (anthropic non-stream): {e}")
 
-                    if attempt < MAX_RETRIES - 1:
+                    if attempt < max_attempts - 1:
                         await asyncio.sleep(0.5)
                         x_auth_token = await get_x_auth_token(req)
                         upstream_headers = build_upstream_headers(x_auth_token, model, req)
@@ -349,7 +357,7 @@ async def anthropic_messages(req: Request):
                 _append_index(req, "anthropic", model, {"error": "max_retries_exceeded", "detail": error_msg}, 0, 0, success=False, total_attempts=upstream_attempts, error_message=last_exception)
                 return JSONResponse(
                     status_code=502,
-                    content={"type": "error", "error": {"type": "max_retries_exceeded", "message": f"上游多次失败({MAX_RETRIES}次): {error_msg}"}},
+                    content={"type": "error", "error": {"type": "max_retries_exceeded", "message": f"上游多次失败({max_attempts}次): {error_msg}"}},
                 )
 
         tok_in, tok_out = 0, 0
@@ -580,6 +588,7 @@ async def openai_chat_completions(req: Request):
 
     # ---- non-stream ----
     if not stream:
+        max_attempts, timeout = _non_stream_limits(req)
         r = None
         last_exception = None
         success = False
@@ -587,10 +596,10 @@ async def openai_chat_completions(req: Request):
         try:
             async with httpx.AsyncClient(
                     verify=verify,
-                    timeout=httpx.Timeout(500.0),
+                    timeout=httpx.Timeout(timeout),
                     trust_env=TRUST_ENV,
             ) as client:
-                for attempt in range(MAX_RETRIES):
+                for attempt in range(max_attempts):
                     upstream_attempts += 1
                     try:
                         r = await client.post(upstream_url, headers=upstream_headers, json=body)
@@ -603,7 +612,7 @@ async def openai_chat_completions(req: Request):
                         last_exception = e
                         logging.warning(f"Attempt {attempt} upstream error (openai non-stream): {e}")
 
-                    if attempt < MAX_RETRIES - 1:
+                    if attempt < max_attempts - 1:
                         await asyncio.sleep(0.5)
                         x_auth_token = await get_x_auth_token(req)
                         upstream_headers = build_upstream_headers(x_auth_token, model, req)
@@ -624,7 +633,7 @@ async def openai_chat_completions(req: Request):
                 _append_index(req, "openai", model, {"error": "max_retries_exceeded", "detail": error_msg}, 0, 0, success=False, total_attempts=upstream_attempts, error_message=last_exception)
                 return JSONResponse(
                     status_code=502,
-                    content={"error": {"message": f"\u4e0a\u6e38\u591a\u6b21\u5931\u8d25({MAX_RETRIES}\u6b21): {error_msg}", "type": "max_retries_exceeded"}},
+                    content={"error": {"message": f"\u4e0a\u6e38\u591a\u6b21\u5931\u8d25({max_attempts}\u6b21): {error_msg}", "type": "max_retries_exceeded"}},
                 )
 
         tok_in, tok_out = 0, 0
