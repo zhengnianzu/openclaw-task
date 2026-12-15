@@ -240,6 +240,10 @@ persona 只是一个目录：`persona list` 以目录为准，因此客户端只
 | `TAICHU_MAX_TURNS` | `60` | 单轮内 LLM/tool 轮次上限 |
 | `TAICHU_TIMEOUT_GRACE` | `60` | 本地强杀比 taichu 自身 deadline 多等的秒数 |
 | `TAICHU_TOOLS` | 空 | 工具包目录，仅 docker 启动壳挂载到 `/tools` |
+| `IMAGE_READING` | `off` | `on` 才向主配置及各 agent 配置写入原生工具清单；`off` 移除 `tool_manifest` |
+
+`IMAGE_READING=off` 时不会生成 `tools.json` 或保留已有 `tool_manifest`。空工具清单同样
+会进入 CLI 证据校验，不能用来代替“不声明工具”。
 
 ---
 
