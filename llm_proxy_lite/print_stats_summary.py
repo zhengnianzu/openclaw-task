@@ -52,6 +52,8 @@ class DataItem(BaseModel):
     count: int = 0
     input_token_num: int = 0
     output_token_num: int = 0
+    cache_read_token_num: int = 0
+    cache_write_token_num: int = 0
     error_counts: dict[str, int] = Field(default_factory=dict)
     error_examples: dict[str, str] = Field(default_factory=dict)
     stream_counts: dict[str, int] = Field(default_factory=dict)
@@ -63,6 +65,8 @@ class SummaryItem(BaseModel):
     status: Literal['success', 'error']
     total_input: int = 0
     total_output: int = 0
+    total_cache_read: int = 0
+    total_cache_write: int = 0
 
 
 def find_files(filter_suffix="*-res.json"):
@@ -111,7 +115,43 @@ def _matches_model(model: str, model_filter: str) -> bool:
     return not model_filter or model.casefold() in {name.strip().casefold() for name in model_filter.split(",")}
 
 
-def _aggregate_index_entries(entries, model_filter, date_start, date_end, status, model_count_data):
+def cache_tokens_from_usage(usage: dict) -> tuple[int, int]:
+    """读取 Responses、Chat Completions、Messages 的缓存 token。"""
+    details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {}
+    cache_creation = usage.get("cache_creation") or {}
+    read = usage.get("cache_read_input_tokens") or usage.get("cached_tokens") or details.get("cached_tokens") or 0
+    write = usage.get("cache_creation_input_tokens") or 0
+    write = write or (cache_creation.get("ephemeral_5m_input_tokens") or 0) + (cache_creation.get("ephemeral_1h_input_tokens") or 0)
+    return int(read), int(write)
+
+
+def _cache_tokens_from_trace(index_file: Path, entry: dict) -> tuple[int, int]:
+    """新索引直接读取；旧索引按 offset 从原始响应恢复缓存用量。"""
+    if "tok_cache_read" in entry or "tok_cache_write" in entry:
+        return entry.get("tok_cache_read") or 0, entry.get("tok_cache_write") or 0
+    try:
+        data_file = index_file.parent / entry["file"]
+        with data_file.open("rb") as f:
+            f.seek(entry["offset"])
+            trace = json.loads(f.read(entry["length"]))
+    except (KeyError, OSError, ValueError, TypeError, json.JSONDecodeError):
+        return 0, 0
+
+    response = trace.get("res") or {}
+    cache_read = cache_write = 0
+    for chunk in [response.get("json") or {}, *(response.get("chunks") or [])]:
+        if not isinstance(chunk, dict):
+            continue
+        for usage in (chunk.get("usage"), (chunk.get("message") or {}).get("usage"),
+                      (chunk.get("response") or {}).get("usage")):
+            if isinstance(usage, dict):
+                read, write = cache_tokens_from_usage(usage)
+                cache_read = read or cache_read
+                cache_write = write or cache_write
+    return cache_read, cache_write
+
+
+def _aggregate_index_entries(entries, model_filter, date_start, date_end, status, model_count_data, index_file: Path):
     """将 index 条目聚合到 model_count_data 字典中。"""
     for entry in entries:
         ts = entry.get("ts", "")
@@ -128,6 +168,7 @@ def _aggregate_index_entries(entries, model_filter, date_start, date_end, status
 
         tok_in = entry.get("tok_in", 0) or 0
         tok_out = entry.get("tok_out", 0) or 0
+        tok_cache_read, tok_cache_write = _cache_tokens_from_trace(index_file, entry)
         stream_status = entry.get("stream_status")
 
         # 新索引用 HTTP 和流完成状态记录成败，旧索引沿用原有口径。
@@ -143,6 +184,8 @@ def _aggregate_index_entries(entries, model_filter, date_start, date_end, status
             model_count_data[_model]["success"].count += 1
             model_count_data[_model]["success"].input_token_num += tok_in
             model_count_data[_model]["success"].output_token_num += tok_out
+            model_count_data[_model]["success"].cache_read_token_num += tok_cache_read
+            model_count_data[_model]["success"].cache_write_token_num += tok_cache_write
             if stream_status:
                 counts = model_count_data[_model]["success"].stream_counts
                 counts[stream_status] = counts.get(stream_status, 0) + 1
@@ -150,6 +193,8 @@ def _aggregate_index_entries(entries, model_filter, date_start, date_end, status
             model_count_data[_model]["error"].count += 1
             model_count_data[_model]["error"].input_token_num += tok_in
             model_count_data[_model]["error"].output_token_num += tok_out
+            model_count_data[_model]["error"].cache_read_token_num += tok_cache_read
+            model_count_data[_model]["error"].cache_write_token_num += tok_cache_write
             reason = entry.get("error_message")
             error_type = entry.get("error_type")
             if not error_type and isinstance(reason, dict):
@@ -193,7 +238,7 @@ def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', 
         for index_file in index_files:
             entries = _load_index_file(str(index_file))
             if entries is not None:
-                _aggregate_index_entries(entries, model, date_start, date_end, status, model_count_data)
+                _aggregate_index_entries(entries, model, date_start, date_end, status, model_count_data, index_file)
     else:
         # ---- 降级路径：扫描所有 res 文件 ----
         for file in find_files():
@@ -259,10 +304,14 @@ def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', 
             summary_success.count += data['count']
             summary_success.total_input += data['input_token_num']
             summary_success.total_output += data['output_token_num']
+            summary_success.total_cache_read += data['cache_read_token_num']
+            summary_success.total_cache_write += data['cache_write_token_num']
         elif data['status'] == 'error':
             summary_error.count += data['count']
             summary_error.total_input += data['input_token_num']
             summary_error.total_output += data['output_token_num']
+            summary_error.total_cache_read += data['cache_read_token_num']
+            summary_error.total_cache_write += data['cache_write_token_num']
 
     res = {"data": res_data, "summary": [summary_success.model_dump(), summary_error.model_dump()]}
 
@@ -277,6 +326,8 @@ API 调用统计摘要
 失败输出 Tokens: {summary_error.total_output}
 总输入 Tokens: {summary_success.total_input + summary_error.total_input}
 总输出 Tokens: {summary_success.total_output + summary_error.total_output}
+总缓存读取 Tokens: {summary_success.total_cache_read + summary_error.total_cache_read}
+总缓存写入 Tokens: {summary_success.total_cache_write + summary_error.total_cache_write}
 总 Tokens: {summary_success.total_input + summary_success.total_output + summary_error.total_input + summary_error.total_output}
 
 按模型统计:
@@ -287,14 +338,17 @@ API 调用统计摘要
             _count = val['success'].count
             _input_token = val['success'].input_token_num
             _output_token = val['success'].output_token_num
+            _cache_read = val['success'].cache_read_token_num
+            _cache_write = val['success'].cache_write_token_num
             _all_token = _input_token + _output_token
-            print_log += f"""{key}: 成功 {_count} 次, 输入 {_input_token} , 输出 {_output_token}, 总计 {_all_token} tokens"""
+            print_log += f"""{key}: 成功 {_count} 次, 输入 {_input_token} , 输出 {_output_token}, 缓存读取 {_cache_read}, 缓存写入 {_cache_write}, 总计 {_all_token} tokens"""
             print_log += '\n'
             for stream_status, count in val['success'].stream_counts.items():
                 print_log += f"  {count} 次: {stream_status}\n"
         if val['error'].count > 0:
             print_log += (f"{key}: 失败 {val['error'].count} 次, 输入 {val['error'].input_token_num}, "
-                          f"输出 {val['error'].output_token_num} tokens\n")
+                          f"输出 {val['error'].output_token_num}, 缓存读取 {val['error'].cache_read_token_num}, "
+                          f"缓存写入 {val['error'].cache_write_token_num} tokens\n")
             for reason, count in val['error'].error_counts.items():
                 print_log += f"  {count} 次: {reason}\n"
                 example = val['error'].error_examples.get(reason)

@@ -26,7 +26,9 @@ harness 轨迹落盘位置 (沙箱内路径, 脚本在沙箱里被 harness_autom
                  (persona: main→sys_celia_main；按 session 累计全部 run；缺失时退回
                  $TAICHU_HOME/evidence/<agent>/native/taichu-session-ledger.jsonl。
                  工具调用 = model_output.payload.assistant.content 里的 toolCall 块)
-  - codex： 暂未保存session
+  - codex      : ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
+                 (session_meta.payload.cwd 里的 workspace[-<agent>] 区分 agent；
+                 response_item 含 message/function_call，token 取每轮最后的 token_count)
   (其余 harness 走「基类 HarnessAdapter」兜底: 不解析轨迹, 只靠 evaluator_use.log +
    run.log 给大致结果, 分级忽略 ge3 门槛, 结果带 "fallback": True)
 """
@@ -49,6 +51,7 @@ except ImportError:  # 部署环境缺 zstandard 时降级:DSH 轨迹解析返�
     zstandard = None
 
 evaluator_agent = "evaluator"
+_EVAL_COMP_RE = re.compile(r'"completion"\s*:\s*(null|-?[0-9.]+)')
 
 # ============================================================================
 # harness 适配器
@@ -1738,6 +1741,137 @@ class TaichuAdapter(HarnessAdapter):
         return _extract_completion_from_eval_text(texts) if texts else (False, None)
 
 
+class CodexAdapter(HarnessAdapter):
+    """Codex CLI rollout 原生会话轨迹适配器。
+
+    ``sessions/YYYY/MM/DD/rollout-*.jsonl`` 中的 ``session_meta.payload.cwd``
+    用于区分 main/evaluator；同一回合的 response_item 和 event_msg 有镜像
+    内容，只解析 response_item，避免工具调用和回复重复统计。
+    """
+
+    name = "codex"
+
+    @staticmethod
+    def _read_events(path: Path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(event, dict):
+                        yield event
+        except OSError:
+            return
+
+    @classmethod
+    def _session_meta(cls, path: Path) -> Dict[str, Any]:
+        for event in cls._read_events(path):
+            if event.get("type") == "session_meta":
+                payload = event.get("payload")
+                return payload if isinstance(payload, dict) else {}
+        return {}
+
+    @classmethod
+    def _matches_agent(cls, path: Path, agent_name: str) -> bool:
+        cwd = str(cls._session_meta(path).get("cwd") or "").rstrip("/\\")
+        parts = Path(cwd).parts
+        workspace = "workspace" if agent_name == "main" else f"workspace-{agent_name}"
+        return workspace in parts
+
+    def find_trajectory(self, agent_name: str) -> Optional[Path]:
+        root = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser() / "sessions"
+        if not root.is_dir():
+            return None
+        candidates = [
+            (str(self._session_meta(path).get("timestamp") or ""), path)
+            for path in root.rglob("rollout-*.jsonl")
+            if path.is_file() and self._matches_agent(path, agent_name)
+        ]
+        return max(candidates, default=(None, None), key=lambda item: item[0])[1]
+
+    @staticmethod
+    def _message_text(payload: Dict[str, Any]) -> str:
+        return "\n".join(
+            str(part.get("text") or "")
+            for part in (payload.get("content") or [])
+            if isinstance(part, dict) and part.get("type") == "output_text"
+        )
+
+    def analyze(self, path: Path, agent_name: str) -> Dict[str, int]:
+        tool_calls = plain_rounds = assistant_rounds = 0
+        input_tk = output_tk = reasoning_tk = 0
+        # 同一模型调用可能先输出说明文字、再调用多个工具；token_count 是调用
+        # 结束边界，last_token_usage 是本次调用的增量（跨用户轮次也可直接累加）。
+        round_tool_calls = 0
+        round_has_text = False
+
+        def finish_round() -> None:
+            nonlocal plain_rounds, assistant_rounds, round_tool_calls, round_has_text
+            if round_tool_calls or round_has_text:
+                assistant_rounds += 1
+                if not round_tool_calls and round_has_text:
+                    plain_rounds += 1
+            round_tool_calls = 0
+            round_has_text = False
+
+        for event in self._read_events(path):
+            event_type = event.get("type")
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if event_type == "event_msg" and payload.get("type") == "token_count":
+                info = payload.get("info")
+                usage = info.get("last_token_usage") if isinstance(info, dict) else None
+                if isinstance(usage, dict):
+                    input_tk += int(usage.get("input_tokens") or 0)
+                    output_tk += int(usage.get("output_tokens") or 0)
+                    reasoning_tk += int(
+                        usage.get("reasoning_output_tokens")
+                        or usage.get("reasoning_tokens") or 0
+                    )
+                finish_round()
+                continue
+            if event_type != "response_item":
+                continue
+            payload_type = payload.get("type")
+            if payload_type in ("function_call", "custom_tool_call"):
+                tool_calls += 1
+                round_tool_calls += 1
+            elif payload_type == "message" and payload.get("role") == "assistant":
+                round_has_text = round_has_text or bool(self._message_text(payload).strip())
+        # 兼容缺少 token_count 的旧版/中断会话；已有 token_count 的轮次标志已清空。
+        finish_round()
+        return {
+            "tool_calls": tool_calls,
+            "plain_rounds": plain_rounds,
+            "assistant_rounds": assistant_rounds,
+            "input_tokens": input_tk,
+            "output_tokens": output_tk,
+            "reasoning_tokens": reasoning_tk,
+            # Codex 的 output_tokens 已包含 reasoning token，不能再次相加。
+            "total_tokens": input_tk + output_tk,
+        }
+
+    def extract_eval_traj_verdict(self, path: Optional[Path]) -> Tuple[bool, Optional[float]]:
+        if not path or not path.is_file():
+            return False, None
+        texts = [
+            self._message_text(payload)
+            for event in self._read_events(path)
+            if event.get("type") == "response_item"
+            and isinstance((payload := event.get("payload")), dict)
+            and payload.get("type") == "message"
+            and payload.get("role") == "assistant"
+            and self._message_text(payload).strip()
+        ]
+        return _extract_completion_from_eval_text(texts) if texts else (False, None)
+
+
 HARNESS_ADAPTER_CLASSES: Dict[str, type] = {
     "openclaw": OpenclawAdapter,
     "openclaw-local": OpenclawAdapter,
@@ -1753,6 +1887,7 @@ HARNESS_ADAPTER_CLASSES: Dict[str, type] = {
     "jiuwenswarm-dev-stable": JiuwenSwarmAdapter,
     "jiuwenswarm-xiaoyi": JiuwenSwarmXiaoyiAdapter,
     "taichu": TaichuAdapter,
+    "codex": CodexAdapter,
 }
 
 
