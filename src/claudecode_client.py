@@ -32,8 +32,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-from extract_harness_main_model.extract_harness_main_model import load_config
-from src.api_health import api_error_status, log_api_retry, wait_for_api_if_needed
+from src.api_health import api_error_status, wait_for_api_if_needed
 from src.workspace import BaseWorkspaceManager, copy_path
 from src.config import AgentModelConfig, warn_agent_model_conflict
 
@@ -158,15 +157,16 @@ def _resolve_claude_error_message(
     ``unknown``，同时把真正的 HTTP/API 错误写进最后一个 TextBlock。
     若无条件优先使用 ``msg.error``，run.log 就只能看到 ``unknown``。
     """
+    # 优先保留带 HTTP 状态码的详情，避免被 authentication_failed 等分类覆盖。
+    for detail in (result_error, assistant_text):
+        if detail and api_error_status(detail):
+            return detail.strip()
     normalized_error = (assistant_error or "").strip()
-    assistant_detail = (assistant_text or "").strip()
-    result_detail = (result_error or "").strip()
-    # SDK 有时只给 rate_limit 等分类，具体 HTTP 码却在 CLI 的错误文本里。
-    for detail in (result_detail, assistant_detail):
-        if api_error_status(detail):
-            return detail
     if normalized_error and normalized_error.lower() not in _GENERIC_CLAUDE_ERRORS:
         return normalized_error
+
+    assistant_detail = (assistant_text or "").strip()
+    result_detail = (result_error or "").strip()
 
     # 兼容服务通常把完整错误放在 TextBlock，例如 ``API Error: 400 ...``。
     # 这类明确的错误文本优先级最高；普通 assistant 文本则让位给 result。
@@ -248,15 +248,6 @@ class ClaudecodeAgent:
         self._sdk: Optional[ClaudeSDKClient] = None
         self._lock = asyncio.Lock()
         self._last_result_at: Optional[float] = None
-
-    def _api_settings(self, path: Path) -> dict:
-        # 覆盖服务地址时，凭据也要取自同一来源，不能混用主模型的 Key。
-        env = self._env if self._env.get("ANTHROPIC_BASE_URL") else os.environ
-        if not env.get("ANTHROPIC_BASE_URL"):
-            if "user" not in self._extra_options.get("setting_sources", ["user"]):
-                raise ValueError("当前 agent 不使用用户配置")
-            env = load_config(Path(os.getenv("CLAUDE_SETTINGS_PATH") or path).expanduser())["env"]
-        return {"env": dict(env, ANTHROPIC_MODEL=self._model) if self._model else env}
 
     def _build_options(self) -> ClaudeAgentOptions:
         mcp_servers: Dict[str, Any] = {}
@@ -427,6 +418,7 @@ class ClaudecodeAgent:
 
                 text_parts: List[str] = []
                 last_result: Optional[ResultMessage] = None
+                retry_status: Optional[int] = None
                 last_assistant_error: Optional[str] = None
                 last_assistant_text: Optional[str] = None
 
@@ -445,6 +437,8 @@ class ClaudecodeAgent:
                             last_assistant_text = assistant_text
                         if msg.error:
                             last_assistant_error = msg.error
+                        else:
+                            retry_status = None
                         for block in msg.content:
                             if isinstance(block, ToolUseBlock):
                                 if block.id in tool_calls_by_id:
@@ -478,6 +472,9 @@ class ClaudecodeAgent:
                         # 最后一轮 fsync。close() 会据此补足一个很短的落盘窗口。
                         self._last_result_at = time.monotonic()
                     elif isinstance(msg, SystemMessage):
+                        # 部分 CLI 只在本次请求的重试事件中返回状态码。
+                        if msg.subtype == "api_retry":
+                            retry_status = msg.data.get("error_status")
                         # thinking_tokens 是 SDK 的流式思考进度心跳,单次 execute
                         if msg.subtype == "thinking_tokens":
                             continue
@@ -507,6 +504,7 @@ class ClaudecodeAgent:
                         content=content,
                         stop_reason="error",
                         error_message=error_message,
+                        api_error_status=retry_status,
                         tool_calls=tool_calls,
                     )
 
@@ -529,7 +527,7 @@ class ClaudecodeAgent:
                         content=content,
                         stop_reason=last_result.subtype or "error",
                         error_message=error_message,
-                        api_error_status=last_result.api_error_status,
+                        api_error_status=last_result.api_error_status or retry_status,
                         usage=last_result.usage,
                         session_id=last_result.session_id,
                         total_cost_usd=last_result.total_cost_usd,
@@ -836,19 +834,14 @@ def make_claudecode_execute_with_retry(client: ClaudecodeClient):
     """
 
     async def execute_with_retry(agent: ClaudecodeAgent, query_text: str, options):
-        attempt = 1
-        retry_model = None
-        while True:
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, EXECUTION_MAX_ATTEMPTS + 1):
             result = None
-            if retry_model:
-                log_api_retry(retry_model, agent, query_text)
             try:
                 result = await agent.execute(query_text, options=options)
                 if result is None:
                     raise ClaudecodeError("ClaudeSDKClient returned None")
                 if result.success and result.content:
-                    if retry_model:
-                        logger.info("原任务请求成功，agent=%s，session=%s", agent.agent_name, agent.session_name)
                     # stop_reason 非 "complete" 说明本轮被截断/异常返回,标 incomplete
                     evidence_incomplete = (result.stop_reason or "complete") != "complete"
                     return result, evidence_incomplete
@@ -858,16 +851,19 @@ def make_claudecode_execute_with_retry(client: ClaudecodeClient):
                     )
                 raise ClaudecodeError("ClaudeSDKClient returned empty content")
             except Exception as e:
-                if retry_model := await wait_for_api_if_needed("claude-code", agent, result or e, agent._api_settings):
-                    continue  # API 故障不消耗普通重试次数
+                if attempt < EXECUTION_MAX_ATTEMPTS and await wait_for_api_if_needed("claude-code", agent, result or e):
+                    continue
+                last_exc = e
                 if attempt >= EXECUTION_MAX_ATTEMPTS:
                     raise
                 logger.warning(
                     "调用失败 (第 %d/%d 次): %s; %ds 后重试",
                     attempt, EXECUTION_MAX_ATTEMPTS, e, EXECUTION_RETRY_WAIT_SECONDS,
                 )
-                attempt += 1
                 await asyncio.sleep(EXECUTION_RETRY_WAIT_SECONDS)
+        if last_exc is not None:
+            raise last_exc
+        raise ClaudecodeError("ClaudeSDKClient: unknown error after retries")
 
     return execute_with_retry
 
