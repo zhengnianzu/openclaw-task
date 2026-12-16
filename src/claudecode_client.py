@@ -32,7 +32,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-from src.api_health import api_error_status, wait_for_api_if_needed
+from src.api_health import api_error_status, log_api_retry, wait_for_api_if_needed
 from src.workspace import BaseWorkspaceManager, copy_path
 from src.config import AgentModelConfig, warn_agent_model_conflict
 
@@ -851,7 +851,8 @@ def make_claudecode_execute_with_retry(client: ClaudecodeClient):
                     )
                 raise ClaudecodeError("ClaudeSDKClient returned empty content")
             except Exception as e:
-                if attempt < EXECUTION_MAX_ATTEMPTS and await wait_for_api_if_needed("claude-code", agent, result or e):
+                if attempt < EXECUTION_MAX_ATTEMPTS and (model := await wait_for_api_if_needed("claude-code", agent, result or e)):
+                    log_api_retry(model, agent, query_text)
                     continue
                 last_exc = e
                 if attempt >= EXECUTION_MAX_ATTEMPTS:

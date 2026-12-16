@@ -384,7 +384,7 @@ async def anthropic_messages(req: Request):
         usage = {}
         try:
             resp_json = r.json()
-            usage = resp_json.get("usage", {})
+            usage = resp_json.get("usage") or {}
             tok_in = (usage.get("input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0) + (usage.get("cache_read_input_tokens") or 0)
             tok_out = usage.get("output_tokens") or 0
         except Exception:
@@ -645,7 +645,7 @@ async def openai_chat_completions(req: Request):
         usage = {}
         try:
             resp_json = r.json()
-            usage = resp_json.get("usage", {})
+            usage = resp_json.get("usage") or {}
             tok_in = usage.get("input_tokens") or usage.get("prompt_tokens") or 0
             tok_out = usage.get("output_tokens") or usage.get("completion_tokens") or 0
         except Exception:
