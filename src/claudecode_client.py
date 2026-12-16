@@ -32,7 +32,8 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-from src.api_health import API_WAIT_SECONDS, is_api_error, wait_for_api
+from extract_harness_main_model.extract_harness_main_model import load_config
+from src.api_health import api_error_status, log_api_retry, wait_for_api_if_needed
 from src.workspace import BaseWorkspaceManager, copy_path
 from src.config import AgentModelConfig, warn_agent_model_conflict
 
@@ -105,7 +106,6 @@ class ExecutionResult:
     total_cost_usd: Optional[float] = None
     tool_calls: List[ToolCall] = field(default_factory=list)
     api_error_status: Optional[int] = None
-    api_error_type: Optional[str] = None
 
     def model_copy(self, *, update: Optional[Dict[str, Any]] = None) -> "ExecutionResult":
         data = {
@@ -118,7 +118,6 @@ class ExecutionResult:
             "total_cost_usd": self.total_cost_usd,
             "tool_calls": list(self.tool_calls),
             "api_error_status": self.api_error_status,
-            "api_error_type": self.api_error_type,
         }
         if update:
             data.update(update)
@@ -160,11 +159,14 @@ def _resolve_claude_error_message(
     若无条件优先使用 ``msg.error``，run.log 就只能看到 ``unknown``。
     """
     normalized_error = (assistant_error or "").strip()
-    if normalized_error and normalized_error.lower() not in _GENERIC_CLAUDE_ERRORS:
-        return normalized_error
-
     assistant_detail = (assistant_text or "").strip()
     result_detail = (result_error or "").strip()
+    # SDK 有时只给 rate_limit 等分类，具体 HTTP 码却在 CLI 的错误文本里。
+    for detail in (result_detail, assistant_detail):
+        if api_error_status(detail):
+            return detail
+    if normalized_error and normalized_error.lower() not in _GENERIC_CLAUDE_ERRORS:
+        return normalized_error
 
     # 兼容服务通常把完整错误放在 TextBlock，例如 ``API Error: 400 ...``。
     # 这类明确的错误文本优先级最高；普通 assistant 文本则让位给 result。
@@ -246,6 +248,15 @@ class ClaudecodeAgent:
         self._sdk: Optional[ClaudeSDKClient] = None
         self._lock = asyncio.Lock()
         self._last_result_at: Optional[float] = None
+
+    def _api_settings(self, path: Path) -> dict:
+        # 覆盖服务地址时，凭据也要取自同一来源，不能混用主模型的 Key。
+        env = self._env if self._env.get("ANTHROPIC_BASE_URL") else os.environ
+        if not env.get("ANTHROPIC_BASE_URL"):
+            if "user" not in self._extra_options.get("setting_sources", ["user"]):
+                raise ValueError("当前 agent 不使用用户配置")
+            env = load_config(Path(os.getenv("CLAUDE_SETTINGS_PATH") or path).expanduser())["env"]
+        return {"env": dict(env, ANTHROPIC_MODEL=self._model) if self._model else env}
 
     def _build_options(self) -> ClaudeAgentOptions:
         mcp_servers: Dict[str, Any] = {}
@@ -496,7 +507,6 @@ class ClaudecodeAgent:
                         content=content,
                         stop_reason="error",
                         error_message=error_message,
-                        api_error_type=last_assistant_error,
                         tool_calls=tool_calls,
                     )
 
@@ -520,7 +530,6 @@ class ClaudecodeAgent:
                         stop_reason=last_result.subtype or "error",
                         error_message=error_message,
                         api_error_status=last_result.api_error_status,
-                        api_error_type=last_assistant_error,
                         usage=last_result.usage,
                         session_id=last_result.session_id,
                         total_cost_usd=last_result.total_cost_usd,
@@ -826,66 +835,31 @@ def make_claudecode_execute_with_retry(client: ClaudecodeClient):
       evaluator:本轮回复可能被截断,证据缺失不得当负面证据(D5)。
     """
 
-    def model_config(agent: ClaudecodeAgent):
-        # 按地址选取同一来源的凭据，避免把主模型的 Key 发送给另一个服务。
-        env = agent._env if agent._env.get("ANTHROPIC_BASE_URL") else os.environ
-        sources = agent._extra_options.get("setting_sources", ["user", "project"])
-        if not env.get("ANTHROPIC_BASE_URL") and "user" in sources:
-            path = Path(os.getenv("CLAUDE_SETTINGS_PATH") or _CC_USER_SETTINGS_PATH).expanduser()
-            try:
-                settings = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                return None, False
-            if not isinstance(settings, dict) or not isinstance(settings.get("env"), dict):
-                return None, False
-            env = settings["env"]
-        token = env.get("ANTHROPIC_AUTH_TOKEN")
-        return AgentModelConfig(
-            api="anthropic-messages",
-            base_url=env.get("ANTHROPIC_BASE_URL"),
-            model=agent._model or env.get("ANTHROPIC_MODEL"),
-            api_key=token or env.get("ANTHROPIC_API_KEY"),
-        ), bool(token)
-
     async def execute_with_retry(agent: ClaudecodeAgent, query_text: str, options):
-        deadline = None
         attempt = 1
+        retry_model = None
         while True:
             result = None
+            if retry_model:
+                log_api_retry(retry_model, agent, query_text)
             try:
                 result = await agent.execute(query_text, options=options)
                 if result is None:
                     raise ClaudecodeError("ClaudeSDKClient returned None")
                 if result.success and result.content:
+                    if retry_model:
+                        logger.info("原任务请求成功，agent=%s，session=%s", agent.agent_name, agent.session_name)
                     # stop_reason 非 "complete" 说明本轮被截断/异常返回,标 incomplete
                     evidence_incomplete = (result.stop_reason or "complete") != "complete"
-                    if deadline is not None:
-                        logger.info("原任务请求成功，agent=%s，session=%s", agent.agent_name, agent.session_name)
                     return result, evidence_incomplete
                 if not result.success:
                     raise ClaudecodeError(
                         result.error_message or "ClaudeSDKClient returned error"
                     )
                 raise ClaudecodeError("ClaudeSDKClient returned empty content")
-            except (ClaudecodeError, asyncio.TimeoutError) as e:
-                if is_api_error(
-                    str(e),
-                    status_code=result.api_error_status if result else None,
-                    error_type=result.api_error_type if result else None,
-                ):
-                    config, bearer = model_config(agent)
-                    if config and config.base_url and config.model:
-                        # 服务故障共用 6 小时上限，不消耗普通重试次数。
-                        deadline = deadline or time.monotonic() + API_WAIT_SECONDS
-                        if not await wait_for_api(config, deadline=deadline, bearer=bearer):
-                            raise ClaudecodeError("模型 API 等待恢复超时") from e
-                        logger.info(
-                            "重新发起原任务请求，模型=%s，agent=%s，session=%s",
-                            config.model, agent.agent_name, agent.session_name,
-                        )
-                        logger.info("[Q] %s", query_text)
-                        continue
-                    logger.warning("缺少模型服务地址或模型名，无法探测，按普通错误重试")
+            except Exception as e:
+                if retry_model := await wait_for_api_if_needed("claude-code", agent, result or e, agent._api_settings):
+                    continue  # API 故障不消耗普通重试次数
                 if attempt >= EXECUTION_MAX_ATTEMPTS:
                     raise
                 logger.warning(
@@ -910,10 +884,7 @@ def make_claudecode_get_agent(
             if workspace_manager is not None
             else None
         )
-        # 主任务由 execute_with_retry 统一等待恢复，关闭 Claude CLI 的内置重试。
-        return client.get_agent(
-            agent_name, session_name, cwd=cwd, env={"CLAUDE_CODE_MAX_RETRIES": "0"},
-        )
+        return client.get_agent(agent_name, session_name, cwd=cwd)
 
     return get_agent
 

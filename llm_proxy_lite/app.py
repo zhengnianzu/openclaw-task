@@ -35,8 +35,8 @@ BAN_STREAM = os.getenv("BAN_STREAM", "false").lower() == "true"
 EXPOSE_THINKING = os.getenv("EXPOSE_THINKING", "true").lower() == "true"
 TRUST_ENV = os.getenv("TRUST_ENV", "true").lower() == "true"
 
-# 全局默认：重试次数（不从环境变量读取）
-MAX_RETRIES = 20
+# 普通请求含首次转发最多尝试 3 次，健康探测仍只转发一次。
+MAX_RETRIES = 3
 
 app = FastAPI(title="Anthropic+OpenAI Proxy (FastAPI)")
 
@@ -179,6 +179,25 @@ def _non_stream_limits(req: Request) -> tuple[int, float]:
     if req.headers.get("X-OpenClaw-Health-Probe") == "1":
         return 1, 20.0
     return MAX_RETRIES, 500.0
+
+
+async def _stream_response(stream) -> Response:
+    # StreamingResponse 会先发 HTTP 200。先取首块，才能把上游错误按原状态码返回。
+    first = await anext(stream, b"")
+    if isinstance(first, Response):
+        await anext(stream, None)  # 让上游连接和统计逻辑正常收尾
+        return first
+
+    async def chunks():
+        try:
+            yield first
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await stream.aclose()
+
+    return StreamingResponse(chunks(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 # -----------------------------
@@ -376,7 +395,7 @@ async def anthropic_messages(req: Request):
         )
 
     # ---- stream SSE (pure pass-through) ----
-    async def anthropic_sse_passthrough() -> AsyncIterator[bytes]:
+    async def anthropic_sse_passthrough() -> AsyncIterator[bytes | Response]:
         up_chunks: List[Any] = []
         log_buf = bytearray()
         connection_established = False
@@ -384,7 +403,6 @@ async def anthropic_messages(req: Request):
         log_error = None
         upstream_attempts = 0
         last_exception = None
-        last_retry_status = None
         retry_headers = upstream_headers
         retry_token = x_auth_token
 
@@ -408,30 +426,20 @@ async def anthropic_messages(req: Request):
                                 "headers": dict(r.headers),
                             })
 
-                            if is_rate_limit_status(r.status_code):
+                            if r.status_code >= 400:
                                 err = await r.aread()
-                                last_retry_err_text = err.decode("utf-8", errors="replace")
-                                last_retry_status = r.status_code
-                                log_error = last_retry_err_text
-                                up_chunks.append({"type": "error_body", "body": last_retry_err_text})
-                                logging.warning(f"Attempt {attempt} rate limit (anthropic stream): {r.status_code}")
-                                if attempt < MAX_RETRIES - 1:
+                                log_error = err.decode("utf-8", errors="replace")
+                                up_chunks.append({"type": "error_body", "body": log_error})
+                                if is_rate_limit_status(r.status_code) and attempt < MAX_RETRIES - 1:
+                                    logging.warning(f"Attempt {attempt} rate limit (anthropic stream): {r.status_code}")
                                     await asyncio.sleep(0.5)
                                     retry_token = await get_x_auth_token(req)
                                     retry_headers = build_upstream_headers(retry_token, model, req)
-                                continue
-
-                            connection_established = True
-
-                            if r.status_code >= 400:
-                                err = await r.aread()
-                                err_text = err.decode("utf-8", errors="replace")
-                                log_error = err_text
-                                up_chunks.append({"type": "error_body", "body": err_text})
-                                error_data = {"type": "error", "error": {"type": "api_error", "message": err_text}}
-                                yield f"event: error\ndata: {json.dumps(error_data, ensure_ascii=False)}\n\n".encode("utf-8")
+                                    continue
+                                yield Response(err, status_code=r.status_code, media_type=r.headers.get("content-type"))
                                 return
 
+                            connection_established = True
                             raw_buf = bytearray()
                             committed = False
                             line_buf = ""
@@ -484,18 +492,13 @@ async def anthropic_messages(req: Request):
                             retry_token = await get_x_auth_token(req)
                             retry_headers = build_upstream_headers(retry_token, model, req)
 
-                # All retries exhausted
-                error_msg = str(last_exception) if last_exception else (f"HTTP {last_retry_status}" if last_retry_status else "unknown")
-                logging.error(f"All retries exhausted (anthropic stream): {error_msg}")
-                err_event = {"type": "error", "error": {"type": "max_retries_exceeded", "message": f"上游多次失败({MAX_RETRIES}次): {error_msg}"}}
-                yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
+                logging.error(f"All retries exhausted (anthropic stream): {last_exception}")
+                yield JSONResponse({"error": {"type": "max_retries_exceeded", "message": str(last_exception)}}, status_code=502)
 
         except Exception as e:
             logging.error(f"Failed to create httpx client (anthropic stream): {e}")
-            last_exception = e
             log_error = e
-            err_event = {"type": "error", "error": {"type": "connection_error", "message": str(e)}}
-            yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
+            yield JSONResponse({"error": {"type": "connection_error", "message": str(e)}}, status_code=502)
         finally:
             log_error = sys.exc_info()[1] or log_error
 
@@ -532,11 +535,7 @@ async def anthropic_messages(req: Request):
             }, _tok_in, _tok_out, success=connection_established,
                 total_attempts=upstream_attempts, error_message=log_error, stream_done=stream_done)
 
-    return StreamingResponse(
-        anthropic_sse_passthrough(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return await _stream_response(anthropic_sse_passthrough())
 
 
 # ---------- OpenAI Chat Completions ----------
@@ -652,7 +651,7 @@ async def openai_chat_completions(req: Request):
         )
 
     # ---- stream SSE (OpenAI SSE pass-through) ----
-    async def sse_passthrough() -> AsyncIterator[bytes]:
+    async def sse_passthrough() -> AsyncIterator[bytes | Response]:
         up_chunks: List[Any] = []
         log_buf = bytearray()
         is_responses = req.url.path.endswith("/responses")
@@ -661,7 +660,6 @@ async def openai_chat_completions(req: Request):
         log_error = None
         upstream_attempts = 0
         last_exception = None
-        last_retry_status = None
         retry_headers = upstream_headers
         retry_token = x_auth_token
 
@@ -685,29 +683,20 @@ async def openai_chat_completions(req: Request):
                                 "headers": dict(r.headers),
                             })
 
-                            if is_rate_limit_status(r.status_code):
+                            if r.status_code >= 400:
                                 err = await r.aread()
-                                last_retry_err_text = err.decode("utf-8", errors="replace")
-                                last_retry_status = r.status_code
-                                log_error = last_retry_err_text
-                                up_chunks.append({"type": "error_body", "body": last_retry_err_text})
-                                logging.warning(f"Attempt {attempt} rate limit (openai stream): {r.status_code}")
-                                if attempt < MAX_RETRIES - 1:
+                                log_error = err.decode("utf-8", errors="replace")
+                                up_chunks.append({"type": "error_body", "body": log_error})
+                                if is_rate_limit_status(r.status_code) and attempt < MAX_RETRIES - 1:
+                                    logging.warning(f"Attempt {attempt} rate limit (openai stream): {r.status_code}")
                                     await asyncio.sleep(0.5)
                                     retry_token = await get_x_auth_token(req)
                                     retry_headers = build_upstream_headers(retry_token, model, req)
-                                continue
-
-                            connection_established = True
-
-                            if r.status_code >= 400:
-                                err = await r.aread()
-                                err_text = err.decode("utf-8", errors="replace")
-                                log_error = err_text
-                                up_chunks.append({"type": "error_body", "body": err_text})
-                                yield err_text.encode("utf-8")
+                                    continue
+                                yield Response(err, status_code=r.status_code, media_type=r.headers.get("content-type"))
                                 return
 
+                            connection_established = True
                             async for raw in r.aiter_bytes():
                                 log_buf.extend(raw)
                                 yield raw
@@ -727,19 +716,13 @@ async def openai_chat_completions(req: Request):
                             retry_headers = build_upstream_headers(retry_token, model, req)
 
                 # All retries exhausted
-                error_msg = str(last_exception) if last_exception else (f"HTTP {last_retry_status}" if last_retry_status else "unknown")
-                logging.error(f"All retries exhausted (openai stream): {error_msg}")
-                error_data = {"error": {"message": f"\u4e0a\u6e38\u591a\u6b21\u5931\u8d25({MAX_RETRIES}\u6b21): {error_msg}", "type": "max_retries_exceeded"}}
-                yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n".encode("utf-8")
-                yield b"data: [DONE]\n\n"
+                logging.error(f"All retries exhausted (openai stream): {last_exception}")
+                yield JSONResponse({"error": {"type": "max_retries_exceeded", "message": str(last_exception)}}, status_code=502)
 
         except Exception as e:
             logging.error(f"Failed to create httpx client (openai stream): {e}")
-            last_exception = e
             log_error = e
-            error_data = {"error": {"message": str(e), "type": "connection_error"}}
-            yield f"data: {json.dumps(error_data, ensure_ascii=False)}\n\n".encode("utf-8")
-            yield b"data: [DONE]\n\n"
+            yield JSONResponse({"error": {"type": "connection_error", "message": str(e)}}, status_code=502)
         finally:
             log_error = sys.exc_info()[1] or log_error
 
@@ -781,11 +764,7 @@ async def openai_chat_completions(req: Request):
             }, _tok_in, _tok_out, success=connection_established,
                 total_attempts=upstream_attempts, error_message=log_error, stream_done=stream_done)
 
-    return StreamingResponse(
-        sse_passthrough(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return await _stream_response(sse_passthrough())
 
 
 # ===============================================
