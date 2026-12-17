@@ -288,30 +288,17 @@ class CodexAgent:
         )
         return thread
 
-    async def _run_turn(self, turn, timeout):
-        """执行一轮 Codex 任务，并处理超时后的退出问题。
-
-        Codex SDK 在后台线程中等待模型返回结果。
-        如果超时后直接取消等待，后台线程可能无法退出，
-        导致任务已经报错，但整个进程仍然卡住。
-
-        因此超时后先通知 Codex 停止执行，再等待后台线程结束。
-        """
-        run = asyncio.create_task(turn.run())
+    async def _interrupt_turn(self, turn) -> None:
+        """通知 app-server 停止当前 turn；中断失败只记录，不覆盖原始结果。"""
         try:
-            # 网关等待 API 恢复的时间也算在本轮超时内。
-            # shield 避免超时直接取消 run，这样它还能收到 Codex 已停止的通知。
-            return await asyncio.wait_for(asyncio.shield(run), timeout=timeout)
-        except (Exception, asyncio.CancelledError):
-            # 本地停止等待后，Codex 可能还在执行命令或写文件，需要主动通知它停止这一轮。
-            self._client._interrupted.append(run)
-            try:
-                # 发送停止请求和等待任务结束各限 5 秒，避免在这里一直等下去。
-                await asyncio.wait_for(turn.interrupt(), timeout=5)
-                await asyncio.wait({run}, timeout=5)
-            except Exception as exc:
-                logger.warning("Codex turn 中断失败: %s", exc)
-            raise
+            await turn.interrupt()
+        except Exception as exc:
+            logger.warning(
+                "Codex turn 中断失败: agent=%s session=%s error=%s",
+                self.agent_name,
+                self.session_name,
+                exc,
+            )
 
     async def execute(
         self,
@@ -324,11 +311,22 @@ class CodexAgent:
             else None
         )
 
+        turn = None
         try:
             thread = await self._ensure_thread()
+
+            # thread.run(query) 内部也是先创建 turn 再等待结果。这里显式取得句柄，
+            # 唯一目的是在超时或任务取消时调用 interrupt() 停止服务端执行。
             turn = await thread.turn(query)
-            result = await self._run_turn(turn, timeout)
+            result = (
+                await asyncio.wait_for(turn.run(), timeout=timeout)
+                if timeout is not None
+                else await turn.run()
+            )
         except asyncio.TimeoutError:
+            # wait_for 终止本地等待后，再显式通知 app-server 停止该 turn。
+            if turn is not None:
+                await self._interrupt_turn(turn)
             return ExecutionResult(
                 success=False,
                 stop_reason="timeout",
@@ -336,7 +334,15 @@ class CodexAgent:
                 session_id=getattr(self._thread, "id", None),
                 model_provider=self._defaults.model_provider,
             )
+        except asyncio.CancelledError:
+            if turn is not None:
+                await self._interrupt_turn(turn)
+            raise
         except Exception as exc:
+            # 与 timeout/cancel 保持一致:本地失败后显式通知 server 停止 turn,
+            # 避免 network drop / JSON 解析等异常时 server 端 turn 还在跑。
+            if turn is not None:
+                await self._interrupt_turn(turn)
             return ExecutionResult(
                 success=False,
                 stop_reason="error",
@@ -371,8 +377,6 @@ class CodexClient:
     def __init__(self, codex_home: Path):
         self.codex_home = codex_home
         self._sdk: Optional[AsyncCodex] = None
-        # 记下要求停止的任务，关闭客户端时再检查哪些还没结束。
-        self._interrupted: list[asyncio.Task] = []
         self._agents: Dict[tuple[str, str], CodexAgent] = {}
         self._agent_defaults: Dict[str, _AgentDefaults] = {}
         self.workspace_manager: Optional[CodexWorkspaceManager] = None
@@ -412,16 +416,6 @@ class CodexClient:
         self._sdk = None
         if sdk is not None:
             await sdk.close()
-            if any(not run.done() for run in self._interrupted):
-                # SDK 0.147 关闭后，后台线程可能还在等回复，导致进程无法退出。
-                # fail_all 会让所有会话结束等待，所以要等 SDK 关闭后再调用。
-                sdk._client._sync._router.fail_all(ConnectionError("Codex SDK 已关闭"))
-        if self._interrupted:
-            try:
-                await asyncio.wait_for(asyncio.gather(*self._interrupted, return_exceptions=True), timeout=5)
-            except asyncio.TimeoutError:
-                logger.warning("Codex SDK 关闭后仍有未结束的 turn")
-            self._interrupted.clear()
 
     def register_agent_defaults(
         self,
@@ -554,8 +548,6 @@ def make_codex_get_agent(
 
 def make_codex_execute_with_retry(_client: CodexClient):
     async def execute_with_retry(agent: CodexAgent, query_text: str, options):
-        # 模型 API 故障时由公共方法处理等待和重试。
-        # 如果本轮已记录工具调用，就跳过整轮重试，避免重复写文件。
         result = await execute_with_api_recovery("codex", agent, query_text, options)
         if result.success and result.content:
             incomplete = (result.stop_reason or "complete") != "complete"
