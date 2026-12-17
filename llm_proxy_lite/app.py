@@ -7,6 +7,7 @@ import sys
 import traceback
 import socket
 from contextlib import ExitStack
+from functools import wraps
 from pathlib import Path
 from uuid import uuid4
 from urllib.parse import urlsplit
@@ -18,6 +19,10 @@ from typing import Any, Dict, List, Optional, AsyncIterator
 from fastapi.responses import JSONResponse, StreamingResponse, Response
 
 from print_stats_summary import TRAJECTORY_DIR, statistic_tokens
+
+# Hive 以 python llm_proxy_lite/app.py 启动网关。
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.api_health import PROXY_WAIT_DISABLED, api_wait_enabled, poll_api
 
 # 控制台和重定向输出统一使用 UTF-8，兼容 Linux 和 Windows。
 for stream in (sys.stdout, sys.stderr):
@@ -181,9 +186,48 @@ def _non_stream_limits(req: Request) -> tuple[int, float]:
     return MAX_RETRIES, 500.0
 
 
+def _codex_turn_id(req: Request) -> str | None:
+    # 只暂停本轮主请求的计时，辅助请求不能延长执行期限。
+    try:
+        meta = json.loads(req.headers.get("x-codex-turn-metadata", "{}"))
+    except ValueError:
+        return None
+    if isinstance(meta, dict) and meta.get("request_kind") == "turn" and isinstance(meta.get("turn_id"), str):
+        return meta["turn_id"]
+    return None
+
+
+def _with_api_recovery(handler):
+    """仅在向客户端发送响应前重发当前模型请求，保留本轮已执行的工具结果。"""
+    @wraps(handler)
+    async def forward(req: Request):
+        response = await handler(req)
+        if req.headers.get("X-OpenClaw-Health-Probe") == "1" or not api_wait_enabled():
+            return response
+        # 流式请求只在首块发送前返回 HTTP 错误，开始输出后不会再进入这里。
+        while response.status_code > 400 and not PROXY_WAIT_DISABLED.exists():
+            url, headers = req.state.upstream
+            model = headers["Model-Id"]
+            logging.warning("模型 API 调用失败，开始轮询恢复，模型=%s，HTTP %d", model, response.status_code)
+            ready = await poll_api(url, headers, model, is_disconnected=req.is_disconnected,
+                                   verify=_ssl_verify(), trust_env=TRUST_ENV, turn_id=_codex_turn_id(req))
+            if not ready or await req.is_disconnected():
+                break
+            logging.info("重新发起当前模型请求，模型=%s，原请求 ID=%s", model, req.state.request_id)
+            response = await handler(req)
+        return response
+
+    return forward
+
+
 async def _stream_response(stream) -> Response:
     # StreamingResponse 会先发 HTTP 200。先取首块，才能把上游错误按原状态码返回。
-    first = await anext(stream, b"")
+    async for first in stream:
+        if first:
+            break
+    else:
+        # 上游已返回 200 但首块前断开，仍可由网关安全地重发当前请求。
+        return JSONResponse({"error": {"message": "上游未返回流式数据"}}, status_code=502)
     if isinstance(first, Response):
         await anext(stream, None)  # 让上游连接和统计逻辑正常收尾
         return first
@@ -292,9 +336,10 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
 
 
 @app.post("/v1/messages")
+@_with_api_recovery
 async def anthropic_messages(req: Request):
     """anthropic透传"""
-    body = await req.json()
+    body = dict(await req.json())
     # 沙箱级会话标识：整条链路（body.metadata + 上游请求头）统一用同一个 id
     _apply_session_tag(body)
     stream = bool(body.get("stream", False))
@@ -321,6 +366,7 @@ async def anthropic_messages(req: Request):
 
     x_auth_token = await get_x_auth_token(req)
     upstream_headers = build_upstream_headers(x_auth_token, model, req)
+    req.state.upstream = upstream_url, upstream_headers
     body["model"] = upstream_headers['Model-Id']
 
     # 根据当前请求是否开启 ban_explore 来处理 Task 工具描述
@@ -548,13 +594,14 @@ async def anthropic_messages(req: Request):
 @app.post("/v1/responses")
 @app.post("/v1/chat/completions")
 @app.post("/chat/completions")
+@_with_api_recovery
 async def openai_chat_completions(req: Request):
     """
     OpenAI-compatible endpoint:
       - non-stream: upstream JSON pass-through
       - stream: upstream OpenAI SSE pass-through
     """
-    body = await req.json()
+    body = dict(await req.json())
     # 沙箱级会话标识：整条链路（body.metadata + 上游请求头）统一用同一个 id
     _apply_session_tag(body)
     stream = bool(body.get("stream", False))
@@ -582,6 +629,7 @@ async def openai_chat_completions(req: Request):
 
     x_auth_token = await get_x_auth_token(req)
     upstream_headers = build_upstream_headers(x_auth_token, model, req)
+    req.state.upstream = upstream_url, upstream_headers
     body["model"] = upstream_headers['Model-Id']
     # 根据当前请求是否开启 ban_explore 来处理 Task 工具描述
     tools = _strip_task_explore_line(body.get("tools"), ban_explore=ban_explore)

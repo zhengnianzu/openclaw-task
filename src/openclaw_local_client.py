@@ -24,6 +24,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from src.api_health import execute_with_api_recovery
 from src.config import AgentConfigItem, AgentModelConfig, warn_agent_model_conflict
 from src.evaluator.trajectory import extract_tool_calls
 from src.grok_client import ExecutionOptions, ExecutionResult
@@ -96,6 +97,8 @@ _HISTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 
 class OpenclawLocalError(RuntimeError):
     """OpenClaw 原生配置、CLI 或执行结果不可用。"""
+
+    retry_safe = False
 
 
 # ============================================================================
@@ -494,8 +497,9 @@ class OpenclawLocalAgent:
         error = meta.get("error") or meta.get("aborted") or payload_error
         stop_reason = meta.get("stopReason")
         if error:
-            detail = _redact_error_text(f"{error} {content}".strip())
-            raise OpenclawLocalError(detail)
+            # isError 是布尔标记，前缀 True 会遮住正文开头的状态码。
+            detail = content if error is True and content else f"{error} {content}".strip()
+            raise OpenclawLocalError(_redact_error_text(detail))
         if stop_reason in _TERMINAL_STOP_REASONS or not content:
             raise OpenclawLocalError("OpenClaw 执行中断或回复为空")
         return content, meta
@@ -542,14 +546,19 @@ class OpenclawLocalAgent:
                 ),
                 timeout=timeout,
             )
+            # 首轮失败也要先拿到会话 ID，才能检查本轮工具记录。
+            meta = data.get("meta") if isinstance(data, dict) else None
+            agent_meta = meta.get("agentMeta") if isinstance(meta, dict) else None
+            if not isinstance(agent_meta, dict):
+                agent_meta = {}
+            self._native_session_id = agent_meta.get("sessionId") or self._native_session_id
+            content, meta = self._parse_result(data)
+        except OpenclawLocalError as exc:
+            exc.retry_safe = not self._extract_new_tool_calls(previous_ids) and not self._evidence_incomplete
+            raise
         finally:
             self._discard_message_file(message_file)
 
-        content, meta = self._parse_result(data)
-        agent_meta = meta.get("agentMeta") or {}
-        if not isinstance(agent_meta, dict):
-            agent_meta = {}
-        self._native_session_id = agent_meta.get("sessionId")
         self._initialized = True
 
         return ExecutionResult(
@@ -581,5 +590,5 @@ async def execute_openclaw_local(
 ) -> Tuple[ExecutionResult, bool]:
     """执行单轮查询，并返回结果与工具证据是否不完整。"""
 
-    result = await agent.execute(query_text, options)
+    result = await execute_with_api_recovery("openclaw-tui", agent, query_text, options)
     return result, agent._evidence_incomplete

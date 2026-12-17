@@ -30,6 +30,7 @@ from typing import Any, Dict, Optional
 
 from user_simulator import User_simulator
 
+from src.api_health import PROXY_WAIT_DISABLED, api_wait_enabled
 from src.config import AutomationConfig, ConfigLoader, load_agent_model_configs
 from scripts.task_status import run_stats
 
@@ -769,6 +770,12 @@ async def main(
     # CLI 覆盖:显式传入的 harness_type 优先于配置文件
     if harness_type:
         config.harness_type = harness_type
+
+    # Hive 先启动独立网关，再启动任务。通过沙箱内的标记同步任务开关，跳过 Jiuwen。
+    if "jiuwen" in config.harness_type or not api_wait_enabled():
+        PROXY_WAIT_DISABLED.touch()
+    else:
+        PROXY_WAIT_DISABLED.unlink(missing_ok=True)
 
     automation = HarnessAutomation(config)
     try:

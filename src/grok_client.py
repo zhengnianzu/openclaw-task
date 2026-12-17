@@ -18,7 +18,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
+from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
 
@@ -52,7 +54,7 @@ class ExecutionResult:
     requestId: Optional[str] = None
     num_turns: Optional[int] = None
     modelUsage: Optional[Dict[str, Any]] = field(default=None)
-    tool_calls: List[ToolCall] = field(default_factory=list)
+    tool_calls: Optional[List[ToolCall]] = field(default_factory=list)
 
 
     def model_copy(
@@ -95,7 +97,7 @@ class _AgentDefaults:
     cwd: Path
 
 
-def extract_tool_calls_grok(session_id: str, cwd: Path) -> List[ToolCall]:
+def extract_tool_calls_grok(session_id: str, cwd: Path, grok_home: Optional[Path] = None) -> Optional[List[ToolCall]]:
     """从 Grok session 的 chat_history.jsonl 提取**本轮新增**的工具调用轨迹。
     
     通过 prompt_index 定位最后一轮对话，只提取该轮的工具调用（避免累积历史轮次）。
@@ -103,19 +105,19 @@ def extract_tool_calls_grok(session_id: str, cwd: Path) -> List[ToolCall]:
     Args:
         session_id: Grok 原生 session ID
         cwd: 当前工作目录，用于计算 session 存储路径
+        grok_home: 启动 CLI 时使用的 GROK_HOME
         
     Returns:
-        本轮新增的工具调用列表（按时间顺序）
+        本轮新增的工具调用列表。None 表示无法确认本轮是否执行过工具。
     """
     # Grok 使用 URL 编码的 cwd 作为 session 存储的子目录名
     # 例如 /root -> %2Froot
-    cwd_encoded = str(cwd).replace("/", "%2F")
-    grok_home = resolve_grok_home()
-    chat_history_path = grok_home / "sessions" / cwd_encoded / session_id / "chat_history.jsonl"
+    cwd_encoded = quote(str(cwd), safe="")
+    chat_history_path = (grok_home or resolve_grok_home()) / "sessions" / cwd_encoded / session_id / "chat_history.jsonl"
     
     if not chat_history_path.exists():
         logger.debug("chat_history.jsonl 不存在: %s", chat_history_path)
-        return []
+        return None
     
     # 第一遍扫描：找出最后一个 user 消息的 prompt_index
     last_prompt_index = None
@@ -133,11 +135,11 @@ def extract_tool_calls_grok(session_id: str, cwd: Path) -> List[ToolCall]:
                     continue
     except Exception as exc:
         logger.warning("扫描 prompt_index 失败: %s", exc)
-        return []
+        return None
     
     if last_prompt_index is None:
         logger.debug("未找到 prompt_index，无法确定本轮边界")
-        return []
+        return None
     
     # 第二遍扫描：只提取 last_prompt_index 之后的工具调用
     tool_calls = []
@@ -155,6 +157,8 @@ def extract_tool_calls_grok(session_id: str, cwd: Path) -> List[ToolCall]:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
+                    if in_target_turn:
+                        return None
                     continue
                 
                 msg_type = msg.get("type")
@@ -204,6 +208,7 @@ def extract_tool_calls_grok(session_id: str, cwd: Path) -> List[ToolCall]:
     
     except Exception as exc:
         logger.warning("解析 chat_history.jsonl 失败: %s", exc)
+        return None
     
     logger.debug(
         "Grok 本轮工具调用: session=%s prompt_index=%s tool_calls=%d",
@@ -405,13 +410,10 @@ class GrokAgent:
         success = error_msg is None
         stop_reason = parsed.get("stopReason", "end_turn")
         
-        # 提取工具调用轨迹
-        tool_calls = []
-        if success and native_session_id:
-            try:
-                tool_calls = extract_tool_calls_grok(native_session_id, cwd)
-            except Exception as exc:
-                logger.debug("提取工具调用失败: %s", exc)
+        # 即使 API 失败，本轮也可能已经执行过工具。
+        tool_calls = None
+        if self._grok_session_id:
+            tool_calls = extract_tool_calls_grok(self._grok_session_id, cwd, self._client.grok_home)
         
         return ExecutionResult(
             success=success,
@@ -424,7 +426,7 @@ class GrokAgent:
             requestId=parsed.get("requestId"),
             num_turns=parsed.get("num_turns"),
             modelUsage=parsed.get("modelUsage"),
-            tool_calls=tool_calls,
+            tool_calls=(tool_calls or []) if success else tool_calls,
         )
 
 
@@ -592,7 +594,7 @@ class GrokAgentManager:
 async def execute_grok(agent: GrokAgent, query_text: str, options):
     """执行一次查询并标记非正常结束结果。"""
 
-    result = await agent.execute(query_text, options=options)
+    result = await execute_with_api_recovery("grok", agent, query_text, options)
     if result.success and result.content:
         incomplete = (result.stop_reason or "end_turn") != "end_turn"
         return result, incomplete
