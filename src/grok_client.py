@@ -97,7 +97,7 @@ class _AgentDefaults:
     cwd: Path
 
 
-def extract_tool_calls_grok(session_id: str, cwd: Path) -> Optional[List[ToolCall]]:
+def extract_tool_calls_grok(session_id: Optional[str], cwd: Path) -> Optional[List[ToolCall]]:
     """从 Grok session 的 chat_history.jsonl 提取**本轮新增**的工具调用轨迹。
     
     通过 prompt_index 定位最后一轮对话，只提取该轮的工具调用（避免累积历史轮次）。
@@ -111,7 +111,14 @@ def extract_tool_calls_grok(session_id: str, cwd: Path) -> Optional[List[ToolCal
     """
     # 按 CLI 使用的 GROK_HOME 和编码后的工作目录查找轨迹，避免绝对路径覆盖 sessions 目录。
     cwd_encoded = quote(str(cwd), safe="")
-    chat_history_path = resolve_grok_home() / "sessions" / cwd_encoded / session_id / "chat_history.jsonl"
+    directory = resolve_grok_home() / "sessions" / cwd_encoded
+    if not session_id:
+        # 首轮失败时 CLI 可能不返回 ID。只接受当前会话独立工作目录下唯一的轨迹。
+        histories = list(directory.glob("*/chat_history.jsonl"))
+        if len(histories) != 1:
+            return None
+        session_id = histories[0].parent.name
+    chat_history_path = directory / session_id / "chat_history.jsonl"
     
     if not chat_history_path.exists():
         logger.debug("chat_history.jsonl 不存在: %s", chat_history_path)
@@ -411,7 +418,7 @@ class GrokAgent:
         
         # 工具执行后提交结果时也可能遇到 API 故障，失败时同样要查本轮轨迹。
         tool_calls = None
-        if self._grok_session_id:
+        if self._grok_session_id or not success:
             tool_calls = extract_tool_calls_grok(self._grok_session_id, cwd)
         
         return ExecutionResult(

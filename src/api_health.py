@@ -148,7 +148,12 @@ async def wait_for_api_if_needed(harness, agent, error, load_settings=load_confi
     else:
         return None
     name = getattr(agent, "agent_id", None) or agent.agent_name
-    config = load_model(harness, name, load_settings)
+    if harness == "taichu":
+        # TaiChu 沙箱的 HOME 可能是 /tmp，沿用 CLI 实际使用的配置文件。
+        path = agent.client._agent_configs.get(name) or agent.client.paths.config_file
+        config = load_model(harness, name, lambda _: load_settings(path))
+    else:
+        config = load_model(harness, name, load_settings)
     if config is None:
         return None
     logger.warning("模型 API 调用失败，开始轮询恢复，模型=%s，错误=%s", config.model, reason)

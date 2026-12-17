@@ -511,6 +511,16 @@ class OpenclawLocalAgent:
         if previous_ids is None:
             return []
         try:
+            # 首轮 401 时 CLI 可能只返回错误。用启动时传入的会话键找回原生 ID。
+            if not self._native_session_id and OC_TUI_VERSION == "2026.10.6":
+                database = Path.home() / ".openclaw" / "agents" / self.agent_name / "agent" / "openclaw-agent.sqlite"
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+                    row = connection.execute(
+                        "SELECT current_session_id FROM session_nodes WHERE session_key=?",
+                        (f"agent:{self.agent_name}:{self.session_key}",),
+                    ).fetchone()
+                if row:
+                    self._native_session_id = row[0]
             messages = [
                 row["message"]
                 for row in self._history()
