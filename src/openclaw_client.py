@@ -32,6 +32,7 @@ except ImportError:  # pragma: no cover - SDK 版本差异兜底
 from openclaw_sdk.core.types import ExecutionResult
 from openclaw_sdk.gateway.protocol import ProtocolGateway
 
+from src.api_health import log_api_retry, wait_for_api_if_needed
 from src.workspace import BaseWorkspaceManager, copy_path
 from src.config import AgentModelConfig, warn_agent_model_conflict
 
@@ -786,6 +787,9 @@ def make_openclaw_execute_with_retry(client: OpenClawClient):
                         "检测到不可恢复的 auto-compaction 终态，立即终止当前 agent-loop"
                     )
                     raise RuntimeError(str(e)) from e
+                if attempt < max_attempts and (model := await wait_for_api_if_needed("openclaw", agent, e)):
+                    log_api_retry(model, agent, attempt_query)
+                    continue
                 if "llm request failed" in msg:
                     reason = "llm request failed"
                 else:
