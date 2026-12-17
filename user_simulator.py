@@ -164,6 +164,7 @@ class User_simulator:
         failures = 0
         while failures < 3:
             try:
+                # OpenAI 客户端是同步的，在线程中发请求，避免阻塞事件循环。
                 response = await asyncio.to_thread(
                     self.client.chat.completions.create,
                     model=self.model,

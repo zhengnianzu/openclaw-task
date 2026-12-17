@@ -337,6 +337,7 @@ class PiAgent:
             success=success,
             content=content,
             stop_reason=stop_reason,
+            # stopReason 只说明执行为何结束，判断是否需要等待还要看 errorMessage 里的状态码。
             error_message=(
                 None
                 if success

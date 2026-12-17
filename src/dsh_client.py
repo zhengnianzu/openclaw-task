@@ -242,6 +242,7 @@ def _turn_error(events: List[Dict[str, Any]], finish_reason: Optional[str]) -> s
         reason = data.get("reason") if isinstance(data, dict) else None
         if not isinstance(reason, dict):
             break
+        # DSH 可能把 HTTP 状态码和错误描述分开返回，转成文本时要保留状态码。
         status = reason.get("statusCode") or reason.get("status_code")
         if status:
             return f"HTTP {status}: {reason.get('message') or reason.get('detail') or reason.get('error') or ''}"

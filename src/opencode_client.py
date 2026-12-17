@@ -100,6 +100,7 @@ def _event_error_message(event: Dict[str, Any]) -> Optional[str]:
         # 可读信息在 data.message,依次回退顶层 message/name。
         data = value.get("data")
         data = data if isinstance(data, dict) else {}
+        # OpenCode 的状态码可能在 error.data 或 error 中，只取 message 会漏掉它。
         status = data.get("statusCode") or value.get("statusCode")
         value = (
             data.get("message")

@@ -541,6 +541,7 @@ class TaichuAgent:
                 )
                 # 真实原因在 ledger 的 model_output.error_message；stderr 多是 plugin diagnostics 噪声。
                 if summary.provider_errors:
+                    # 模型报错拼到其他错误信息后，状态码就不在行首了，用 API error 标明它的位置。
                     failure_message += f": API error: {summary.provider_errors[-1][:400]}"
                 elif stderr_text:
                     noise = ("taichu-cli plugin diagnostics",)

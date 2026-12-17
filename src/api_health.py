@@ -19,6 +19,7 @@ PROBE_TIMEOUT_SECONDS = 20
 # 等待进度日志从每 5 分钟一次逐步延长到每 30 分钟一次，探测间隔保持不变。
 LOG_STEP_SECONDS = 5 * 60
 MAX_LOG_INTERVAL_SECONDS = 30 * 60
+# 按任务保存当前 Harness 和各 Agent 的模型配置，避免并发任务探测到其他任务的服务。
 api_wait_context: ContextVar[tuple[str, dict]] = ContextVar("api_wait_context", default=("", {}))
 
 
@@ -186,6 +187,7 @@ async def execute_with_api_recovery(harness, agent, query_text, options):
             if attempt == MAX_EXECUTION_ATTEMPTS or not (model := await wait_for_api_if_needed(harness, agent, exc)):
                 raise
         else:
+            # 有些客户端把 API 错误写在返回结果里，调用本身不会抛异常。
             if result.success or attempt == MAX_EXECUTION_ATTEMPTS:
                 return result
             model = await wait_for_api_if_needed(harness, agent, result)
