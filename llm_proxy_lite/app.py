@@ -187,7 +187,14 @@ def _non_stream_limits(req: Request) -> tuple[int, float]:
 
 
 def _with_api_recovery(handler):
-    """仅在向客户端发送响应前重发当前模型请求，保留本轮已执行的工具结果。"""
+    """在网关等待服务恢复，只重发失败的那一次模型请求。
+
+    一条用户指令可能触发多次模型请求。例如，工具已向文件追加一行，
+    网关把工具结果发给模型时收到 401。直接返回错误可能让本轮任务中断，
+    从头执行用户指令又可能多写一行。网关保留这次带工具结果的请求，
+    服务恢复后从这一步继续，Agent 无需重新执行写入操作。
+    """
+    # 只保留原函数的名称、文档等信息，不缓存请求或响应。
     @wraps(handler)
     async def forward(req: Request):
         response = await handler(req)
@@ -197,6 +204,7 @@ def _with_api_recovery(handler):
         # 全局开关开启后，仍需检查任务进程写入的禁用标记（如 Jiuwen 任务）。
         # 流式请求只在首块发送前返回 HTTP 错误，开始输出后不会再进入这里。
         while response.status_code > 400 and not PROXY_WAIT_DISABLED.exists():
+            # 用本次转发的地址和鉴权信息发短消息探测，避免每次轮询都发送完整对话。
             url, headers = req.state.upstream
             model = headers["Model-Id"]
             logging.warning("模型 API 调用失败，开始轮询恢复，模型=%s，HTTP %d", model, response.status_code)
@@ -205,6 +213,8 @@ def _with_api_recovery(handler):
             if not ready or await req.is_disconnected():
                 break
             logging.info("重新发起当前模型请求，模型=%s，原请求 ID=%s", model, req.state.request_id)
+            # 同一个 Request 已保留解析后的 JSON，无需另外缓存对话和工具结果。
+            # 两个转发入口都先浅拷贝请求体，避免上次替换的 model 和 tools 影响重发。
             response = await handler(req)
         return response
 
