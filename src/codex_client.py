@@ -291,10 +291,10 @@ class CodexAgent:
     async def _run_turn(self, turn, timeout):
         run = asyncio.create_task(turn.run())
         try:
-            # 超时后先通知 SDK 中断，保留 run 接收结束通知。
+            # 网关等待计入单轮超时。shield 让 run 在超时后仍能接收 SDK 的中断通知。
             return await asyncio.wait_for(asyncio.shield(run), timeout=timeout)
         except (Exception, asyncio.CancelledError):
-            # 先中断再等通知。中断失败时保留订阅，SDK 关闭时会唤醒仍在等消息的线程。
+            # 中断请求也可能失败，保留任务引用，关闭客户端时统一回收。
             self._client._interrupted.append(run)
             try:
                 await asyncio.wait_for(turn.interrupt(), timeout=5)
@@ -402,7 +402,7 @@ class CodexClient:
         if sdk is not None:
             await sdk.close()
             if any(not run.done() for run in self._interrupted):
-                # SDK 0.147 的读取线程可能尚未退出。仅在整个客户端关闭后唤醒剩余队列。
+                # SDK 0.147 的读取线程可能仍在等消息。fail_all 会影响所有会话，只能在 SDK 关闭后调用。
                 sdk._client._sync._router.fail_all(ConnectionError("Codex SDK 已关闭"))
         if self._interrupted:
             try:

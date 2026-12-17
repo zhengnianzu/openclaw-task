@@ -13,6 +13,7 @@ import httpx
 from src.extract_harness_main_model import ModelConnection, load_model
 
 logger = logging.getLogger("harness_automation")
+# 限制客户端整轮执行次数（含首次），服务未恢复时的轮询不占用次数。
 MAX_EXECUTION_ATTEMPTS = 5
 POLL_INTERVAL_SECONDS = 60
 PROBE_TIMEOUT_SECONDS = 20
@@ -105,6 +106,7 @@ async def poll_api(url, headers, model, *, is_disconnected=None, verify=True, tr
     async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_SECONDS, verify=verify, trust_env=trust_env) as client:
         while True:
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            # 等待期间客户端可能已超时退出，网关应停止为旧请求探测。
             if is_disconnected and await is_disconnected():
                 return False
             polls += 1
@@ -163,10 +165,12 @@ def log_api_retry(model, agent, query_text):
 
 async def execute_with_api_recovery(harness, agent, query_text, options):
     """没有重试循环的客户端只在模型 API 恢复后重发，普通失败直接返回或抛出。"""
+    # 网关只重发失败的模型请求。错误传到客户端后，重跑整轮可能重复执行写文件等操作。
     for attempt in range(1, MAX_EXECUTION_ATTEMPTS + 1):
         try:
             result = await agent.execute(query_text, options=options)
         except Exception as exc:
+            # OpenClaw TUI 失败时通过异常传递工具检查结果。
             if not getattr(exc, "retry_safe", True):
                 raise
             if attempt == MAX_EXECUTION_ATTEMPTS or not (model := await wait_for_api_if_needed(harness, agent, exc)):

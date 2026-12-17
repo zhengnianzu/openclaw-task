@@ -48,6 +48,7 @@ def openclaw(data, agent, ref=None):
 
 
 def hermes(data, agent):
+    # Hermes 允许只在 provider 中配置默认模型，按客户端的优先级逐项取值。
     model = data["model"]
     service = (data.get("providers") or {}).get(model.get("provider") or "custom", {})
     return ModelConnection(model.get("base_url") or service.get("api") or service.get("base_url"),
@@ -69,6 +70,7 @@ def openjiuwen(data, agent):
 
 
 def opencode(data, agent, ref=None):
+    # --model 只指定模型名时沿用 agent 的 provider，完整引用则连同服务一起切换。
     if ref and "/" in ref:
         provider, model = ref.split("/", 1)
     else:
@@ -146,6 +148,7 @@ def load_model(harness: str, agent: str, read=load_config, *, runtime=None) -> M
         path, parse = PARSERS[harness]
         path = Path.home() / path
         client = getattr(runtime, "_client", None)
+        # 同一沙箱的不同 agent 可能使用独立配置。读错配置会让其他服务的成功响应触发重试。
         if harness == "taichu" and hasattr(runtime, "client"):
             path = runtime.client._agent_configs.get(agent) or runtime.client.paths.config_file
         elif harness == "hermes" and getattr(runtime, "hermes_home", None):
@@ -153,6 +156,7 @@ def load_model(harness: str, agent: str, read=load_config, *, runtime=None) -> M
             if profile.is_file():
                 path = profile
         elif harness in ("codex", "grok", "dsh"):
+            # 这三个客户端启动时可指定各自的配置目录，文件名保持不变。
             path = getattr(client, harness + "_home", path.parent) / path.name
 
         data = read(path)
@@ -168,6 +172,7 @@ def load_model(harness: str, agent: str, read=load_config, *, runtime=None) -> M
         else:
             config = parse(data, agent)
         if harness == "hermes" and override:
+            # 与 Hermes 启动参数一致，只覆盖显式传入的字段，保留 profile 中的其他设置。
             config = ModelConnection(override.base_url or config.base_url, override.api_key or config.api_key,
                                      override.model or config.model, override.api or config.api)
         if not config.base_url or not config.model:

@@ -110,8 +110,7 @@ def extract_tool_calls_grok(session_id: str, cwd: Path, grok_home: Optional[Path
     Returns:
         本轮新增的工具调用列表。None 表示无法确认本轮是否执行过工具。
     """
-    # Grok 使用 URL 编码的 cwd 作为 session 存储的子目录名
-    # 例如 /root -> %2Froot
+    # 按 CLI 使用的 GROK_HOME 和编码后的工作目录查找轨迹，避免绝对路径覆盖 sessions 目录。
     cwd_encoded = quote(str(cwd), safe="")
     chat_history_path = (grok_home or resolve_grok_home()) / "sessions" / cwd_encoded / session_id / "chat_history.jsonl"
     
@@ -158,6 +157,7 @@ def extract_tool_calls_grok(session_id: str, cwd: Path, grok_home: Optional[Path
                     msg = json.loads(line)
                 except json.JSONDecodeError:
                     if in_target_turn:
+                        # 损坏的这行可能就是工具调用，不能把本轮判为可安全重发。
                         return None
                     continue
                 
@@ -410,7 +410,7 @@ class GrokAgent:
         success = error_msg is None
         stop_reason = parsed.get("stopReason", "end_turn")
         
-        # 即使 API 失败，本轮也可能已经执行过工具。
+        # 工具执行后提交结果时也可能遇到 API 故障，失败时同样要查本轮轨迹。
         tool_calls = None
         if self._grok_session_id:
             tool_calls = extract_tool_calls_grok(self._grok_session_id, cwd, self._client.grok_home)
@@ -426,6 +426,7 @@ class GrokAgent:
             requestId=parsed.get("requestId"),
             num_turns=parsed.get("num_turns"),
             modelUsage=parsed.get("modelUsage"),
+            # 成功时沿用列表格式。失败时保留 None，避免把缺失的轨迹当作零次工具调用。
             tool_calls=(tool_calls or []) if success else tool_calls,
         )
 
