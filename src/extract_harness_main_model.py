@@ -23,14 +23,14 @@ def load_config(path: Path) -> dict:
     return loaders[path.suffix.lower()](text)
 
 
-def openclaw(data, agent, ref=None):
+def openclaw(data, agent):
     agents = data.get("agents") or {}
     # 10.6 按名称存储，6.6 用列表。未单独配置模型时继承默认模型。
     if isinstance(agents.get("entries"), dict):
         entry = agents["entries"].get(agent)
     else:
         entry = next((a for a in agents.get("list") or [] if isinstance(a, dict) and a.get("id") == agent), None)
-    ref = ref or (entry or {}).get("model") or agents.get("defaults", {}).get("model")
+    ref = (entry or {}).get("model") or agents.get("defaults", {}).get("model")
     if isinstance(ref, dict):
         ref = ref.get("primary")
     providers = data["models"]["providers"]
@@ -48,13 +48,9 @@ def openclaw(data, agent, ref=None):
 
 
 def hermes(data, agent):
-    # Hermes 允许只在 provider 中配置默认模型，按客户端的优先级逐项取值。
     model = data["model"]
-    service = (data.get("providers") or {}).get(model.get("provider") or "custom", {})
-    return ModelConnection(model.get("base_url") or service.get("api") or service.get("base_url"),
-                           model.get("api_key") or service.get("api_key"),
-                           model.get("model") or model.get("default") or service.get("default_model"),
-                           service.get("transport"))
+    service = data["providers"][model.get("provider") or "custom"]
+    return ModelConnection(service["api"], service.get("api_key"), model["default"], service.get("transport"))
 
 
 def claude_code(data, agent):
@@ -69,42 +65,33 @@ def openjiuwen(data, agent):
     return ModelConnection(cfg["base_url"], cfg.get("api_key"), cfg["model"], cfg.get("provider"))
 
 
-def opencode(data, agent, ref=None):
-    # --model 只指定模型名时沿用 agent 的 provider，完整引用则连同服务一起切换。
-    if ref and "/" in ref:
-        provider, model = ref.split("/", 1)
-    else:
-        provider, model = data["agent"][agent]["model"].split("/", 1)
-        model = ref or model
+def opencode(data, agent):
+    provider, model = data["agent"][agent]["model"].split("/", 1)
     service = data["provider"][provider]
     options = service["options"]
     return ModelConnection(options["baseURL"], options.get("apiKey"), model, service.get("npm"))
 
 
-def codex(data, agent, provider=None, model=None):
-    service = data["model_providers"][provider or data.get("model_provider") or "custom"]
-    return ModelConnection(service["base_url"], service.get("experimental_bearer_token"),
-                           model or data["model"], service.get("wire_api"))
+def codex(data, agent):
+    service = data["model_providers"][data.get("model_provider") or "custom"]
+    return ModelConnection(service["base_url"], service.get("experimental_bearer_token"), data["model"], service.get("wire_api"))
 
 
-def pi(data, agent, provider=None, model=None):
-    service = data["providers"][provider or "custom"]
-    return ModelConnection(service["baseUrl"], service.get("apiKey"), model or service["models"][0]["id"], service.get("api"))
+def pi(data, agent):
+    service = data["providers"]["custom"]
+    return ModelConnection(service["baseUrl"], service.get("apiKey"), service["models"][0]["id"], service.get("api"))
 
 
-def grok(data, agent, provider=None, model=None):
-    name = model or (data.get("models") or {}).get("default") or "default-model"
-    # --model 既可能是配置名，也可能是实际模型 ID。
-    models = data["model"]
-    cfg = models.get(name) or next(item for item in models.values() if item.get("model") == name)
+def grok(data, agent):
+    cfg = data["model"][(data.get("models") or {}).get("default") or "default-model"]
     return ModelConnection(cfg["base_url"], cfg.get("api_key"), cfg["model"], cfg.get("api_backend"))
 
 
-def dsh(data, agent, provider=None, model=None):
+def dsh(data, agent):
     default = data["agent-default-model"]
-    service = data["llm-pi-ai"]["providers"][provider or default.get("provider") or "custom"]
+    service = data["llm-pi-ai"]["providers"][default.get("provider") or "custom"]
     key = (data.get("credentials") or {}).get(service.get("apiKeyEnv"))
-    model = model or default.get("model") or service["models"][0]["id"]
+    model = default.get("model") or service["models"][0]["id"]
     return ModelConnection(service["baseURL"], key, model, service.get("api"))
 
 
@@ -142,39 +129,11 @@ PARSERS["openclaw-tui"] = PARSERS["openclaw"]
 PARSERS["jiuwenswarm-dev"] = PARSERS["jiuwenswarm-xiaoyi"] = PARSERS["jiuwenswarm"]
 
 
-def load_model(harness: str, agent: str, read=load_config, *, runtime=None) -> ModelConnection | None:
+def load_model(harness: str, agent: str, read=load_config) -> ModelConnection | None:
     """只读当前框架的配置。无法确定连接时保留客户端原有错误处理。"""
     try:
         path, parse = PARSERS[harness]
-        path = Path.home() / path
-        client = getattr(runtime, "_client", None)
-        # 同一沙箱的不同 agent 可能使用独立配置。读错配置会让其他服务的成功响应触发重试。
-        if harness == "taichu" and hasattr(runtime, "client"):
-            path = runtime.client._agent_configs.get(agent) or runtime.client.paths.config_file
-        elif harness == "hermes" and getattr(runtime, "hermes_home", None):
-            profile = runtime.hermes_home / "config.yaml"
-            if profile.is_file():
-                path = profile
-        elif harness in ("codex", "grok", "dsh"):
-            # 这三个客户端启动时可指定各自的配置目录，文件名保持不变。
-            path = getattr(client, harness + "_home", path.parent) / path.name
-
-        data = read(path)
-        defaults = getattr(runtime, "_defaults", None)
-        override = getattr(runtime, "_model_override", None)
-        # CLI 可覆盖默认模型，探测时仍按实际选择的 provider 读取地址与密钥。
-        if harness in ("codex", "pi", "dsh", "grok") and defaults:
-            config = parse(data, agent, defaults.model_provider, defaults.model)
-        elif harness == "openclaw-tui" and client:
-            config = parse(data, agent, client._models.get(agent))
-        elif harness == "opencode" and override:
-            config = parse(data, agent, override.resolved_model)
-        else:
-            config = parse(data, agent)
-        if harness == "hermes" and override:
-            # 与 Hermes 启动参数一致，只覆盖显式传入的字段，保留 profile 中的其他设置。
-            config = ModelConnection(override.base_url or config.base_url, override.api_key or config.api_key,
-                                     override.model or config.model, override.api or config.api)
+        config = parse(read(Path.home() / path), agent)
         if not config.base_url or not config.model:
             raise ValueError("缺少模型服务地址或模型名")
         return config

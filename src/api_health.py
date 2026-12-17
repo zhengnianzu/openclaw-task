@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from src.extract_harness_main_model import ModelConnection, load_model
+from src.extract_harness_main_model import ModelConnection, load_config, load_model
 
 logger = logging.getLogger("harness_automation")
 # 限制客户端整轮执行次数（含首次），服务未恢复时的轮询不占用次数。
@@ -26,11 +26,11 @@ def api_wait_enabled() -> bool:
     return os.getenv("API_WAIT_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
-def api_error_status(error) -> int | None:
+def api_error_status(error, status_code: int | None = None) -> int | None:
     """优先使用 SDK 状态码。仅在缺失时从 API 错误文本中提取，忽略本地进程退出码。"""
-    status_code = (getattr(error, "api_error_status", None) or getattr(error, "status_code", None)
-                   or getattr(getattr(error, "response", None), "status_code", None))
     if not isinstance(error, str):
+        status_code = (getattr(error, "api_error_status", None) or getattr(error, "status_code", None)
+                       or getattr(getattr(error, "response", None), "status_code", None))
         error = str(error) if isinstance(error, Exception) else str(error.error_message or error.content or "")
     if isinstance(status_code, str) and status_code.isdigit():
         status_code = int(status_code)
@@ -132,7 +132,7 @@ async def poll_api(url, headers, model, *, is_disconnected=None, verify=True, tr
                 log_interval = min(log_interval + LOG_STEP_SECONDS, MAX_LOG_INTERVAL_SECONDS)
 
 
-async def wait_for_api_if_needed(harness, agent, error) -> str | None:
+async def wait_for_api_if_needed(harness, agent, error, load_settings=load_config) -> str | None:
     """仅在 API 故障时等待。恢复后返回模型名，其他错误交给客户端原来的重试逻辑。"""
     # 关闭时不读配置、不发探测请求，沿用各客户端原有的失败处理。
     if not api_wait_enabled():
@@ -148,7 +148,7 @@ async def wait_for_api_if_needed(harness, agent, error) -> str | None:
     else:
         return None
     name = getattr(agent, "agent_id", None) or agent.agent_name
-    config = load_model(harness, name, runtime=agent)
+    config = load_model(harness, name, load_settings)
     if config is None:
         return None
     logger.warning("模型 API 调用失败，开始轮询恢复，模型=%s，错误=%s", config.model, reason)
@@ -164,7 +164,10 @@ def log_api_retry(model, agent, query_text):
 
 
 async def execute_with_api_recovery(harness, agent, query_text, options):
-    """没有重试循环的客户端只在模型 API 恢复后重发，普通失败直接返回或抛出。"""
+    """适用于没有整轮重试循环的客户端，包括 Codex、DSH、Grok、OpenClaw TUI、Pi 和 TaiChu。
+
+    仅在模型 API 恢复后重发，普通失败直接返回或抛出。
+    """
     # 网关只重发失败的模型请求。错误传到客户端后，重跑整轮可能重复执行写文件等操作。
     for attempt in range(1, MAX_EXECUTION_ATTEMPTS + 1):
         try:
@@ -176,8 +179,10 @@ async def execute_with_api_recovery(harness, agent, query_text, options):
             if attempt == MAX_EXECUTION_ATTEMPTS or not (model := await wait_for_api_if_needed(harness, agent, exc)):
                 raise
         else:
-            # 只有确认本轮没有工具调用时才重发。None 表示工具记录不可用。
-            if result.success or result.tool_calls != [] or attempt == MAX_EXECUTION_ATTEMPTS:
+            if result.success or attempt == MAX_EXECUTION_ATTEMPTS:
+                return result
+            # Grok 读取失败时返回 None，TaiChu 的工具列表可能为空但证据不完整。
+            if result.tool_calls != [] or getattr(result, "evidence_incomplete", False):
                 return result
             model = await wait_for_api_if_needed(harness, agent, result)
             if not model:
