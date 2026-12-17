@@ -17,12 +17,15 @@ logger = logging.getLogger("harness_automation")
 MAX_EXECUTION_ATTEMPTS = 5
 POLL_INTERVAL_SECONDS = 60
 PROBE_TIMEOUT_SECONDS = 20
+# 等待进度日志从每 5 分钟一次逐步延长到每 30 分钟一次，探测间隔保持不变。
 LOG_STEP_SECONDS = 5 * 60
 MAX_LOG_INTERVAL_SECONDS = 30 * 60
+# 任务进程维护的沙箱内标记文件。文件存在时，网关跳过当前任务的 API 恢复等待。
 PROXY_WAIT_DISABLED = Path(__file__).resolve().parents[1] / "logs" / ".disable_api_wait"
 
 
 def api_wait_enabled() -> bool:
+    # 客户端和网关共用环境变量 API_WAIT_ENABLED，默认开启，设为 false 即可关闭等待。
     return os.getenv("API_WAIT_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 
 

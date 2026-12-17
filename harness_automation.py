@@ -771,10 +771,12 @@ async def main(
     if harness_type:
         config.harness_type = harness_type
 
-    # Hive 先启动独立网关，再启动任务。通过沙箱内的标记同步任务开关，跳过 Jiuwen。
+    # Hive 先启动独立网关，网关拿不到任务的 harness_type。
+    # Jiuwen 沿用原有错误处理，即使全局开启等待，也要通过标记文件通知网关跳过。
     if "jiuwen" in config.harness_type or not api_wait_enabled():
         PROXY_WAIT_DISABLED.touch()
     else:
+        # 清除旧标记，避免本次任务误用上次的禁用状态。
         PROXY_WAIT_DISABLED.unlink(missing_ok=True)
 
     automation = HarnessAutomation(config)

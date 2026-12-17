@@ -191,8 +191,10 @@ def _with_api_recovery(handler):
     @wraps(handler)
     async def forward(req: Request):
         response = await handler(req)
+        # 客户端自行控制探测间隔，网关必须直接返回探测结果，避免探测请求也进入等待。
         if req.headers.get("X-OpenClaw-Health-Probe") == "1" or not api_wait_enabled():
             return response
+        # 全局开关开启后，仍需检查任务进程写入的禁用标记（如 Jiuwen 任务）。
         # 流式请求只在首块发送前返回 HTTP 错误，开始输出后不会再进入这里。
         while response.status_code > 400 and not PROXY_WAIT_DISABLED.exists():
             url, headers = req.state.upstream
