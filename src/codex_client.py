@@ -291,12 +291,14 @@ class CodexAgent:
     async def _run_turn(self, turn, timeout):
         run = asyncio.create_task(turn.run())
         try:
-            # 网关等待计入单轮超时。shield 让 run 在超时后仍能接收 SDK 的中断通知。
+            # 网关等待 API 恢复的时间也算在本轮超时内。
+            # shield 避免超时直接取消 run，这样它还能收到 Codex 已停止的通知。
             return await asyncio.wait_for(asyncio.shield(run), timeout=timeout)
         except (Exception, asyncio.CancelledError):
-            # 中断请求也可能失败，保留任务引用，关闭客户端时统一回收。
+            # 本地停止等待后，Codex 可能还在执行命令或写文件，需要主动通知它停止这一轮。
             self._client._interrupted.append(run)
             try:
+                # 发送停止请求和等待任务结束各限 5 秒，避免在这里一直等下去。
                 await asyncio.wait_for(turn.interrupt(), timeout=5)
                 await asyncio.wait({run}, timeout=5)
             except Exception as exc:
@@ -361,6 +363,7 @@ class CodexClient:
     def __init__(self, codex_home: Path):
         self.codex_home = codex_home
         self._sdk: Optional[AsyncCodex] = None
+        # 记下要求停止的任务，关闭客户端时再检查哪些还没结束。
         self._interrupted: list[asyncio.Task] = []
         self._agents: Dict[tuple[str, str], CodexAgent] = {}
         self._agent_defaults: Dict[str, _AgentDefaults] = {}
@@ -402,7 +405,8 @@ class CodexClient:
         if sdk is not None:
             await sdk.close()
             if any(not run.done() for run in self._interrupted):
-                # SDK 0.147 的读取线程可能仍在等消息。fail_all 会影响所有会话，只能在 SDK 关闭后调用。
+                # SDK 0.147 关闭后，后台线程可能还在等回复，导致进程无法退出。
+                # fail_all 会让所有会话结束等待，所以要等 SDK 关闭后再调用。
                 sdk._client._sync._router.fail_all(ConnectionError("Codex SDK 已关闭"))
         if self._interrupted:
             try:
@@ -542,6 +546,8 @@ def make_codex_get_agent(
 
 def make_codex_execute_with_retry(_client: CodexClient):
     async def execute_with_retry(agent: CodexAgent, query_text: str, options):
+        # 模型 API 故障时由公共方法处理等待和重试。
+        # 如果本轮已记录工具调用，就跳过整轮重试，避免重复写文件。
         result = await execute_with_api_recovery("codex", agent, query_text, options)
         if result.success and result.content:
             incomplete = (result.stop_reason or "complete") != "complete"
