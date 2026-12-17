@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from datetime import datetime
@@ -6,9 +7,13 @@ from typing import TYPE_CHECKING
 import httpx
 from openai import OpenAI
 
+from src.api_health import api_error_status, api_wait_enabled, wait_for_api
+from src.extract_harness_main_model import ModelConnection
+
 if TYPE_CHECKING:
     from src.config import MultiTurnConfig
 
+logger = logging.getLogger("harness_automation")
 
 # 配置 api_use.log，每次调用追加一行 JSON
 api_logger = logging.getLogger("api_use")
@@ -56,6 +61,7 @@ class User_simulator:
         # 缓存初始化时刻会让"最近/今年/本周"等相对语义永远停在会话开始那一刻。
         # 改为 chat() 每次调用时现算(_now_str),保证时间随真实调用时刻推进。
         self.model = model
+        self.proxy = proxy
         self.messages: list[dict] = []  # 记录对话历史，用于拼入 system prompt
         self.client = OpenAI(
             api_key=api_key,
@@ -101,7 +107,11 @@ class User_simulator:
             lines.append(f"[{role}]: {msg['content']}")
         return "\n".join(lines)
 
-    def chat(
+    def chat(self, query: str, evaluator_feedback: str | None = None, **kwargs) -> str:
+        """保留独立脚本使用的同步入口。"""
+        return asyncio.run(self.achat(query, evaluator_feedback, **kwargs))
+
+    async def achat(
         self, query: str, evaluator_feedback: str | None = None, *,
         multi_turn: "MultiTurnConfig | None" = None, remaining_turns: int | None = None,
     ) -> str:
@@ -150,28 +160,42 @@ class User_simulator:
         last_exc = None
         response = None
         reply = ""
-        for attempt in range(3):
+        # 只有空回复和普通错误占用三次机会，API 恢复后重发同一轮。
+        failures = 0
+        while failures < 3:
             try:
-                response = self.client.chat.completions.create(
+                # OpenAI 客户端是同步的，在线程中发请求，避免阻塞事件循环。
+                response = await asyncio.to_thread(
+                    self.client.chat.completions.create,
                     model=self.model,
                     messages=full_messages,
                 )
             except Exception as e:
+                if api_wait_enabled() and (status := api_error_status(e)):
+                    # 模拟器可以单独配置模型。只重试本次模拟回复，不重新执行主任务。
+                    base = str(self.client.base_url).rstrip("/")
+                    config = ModelConnection(base, self.client.api_key, self.model, "openai-completions")
+                    logger.warning("用户模拟器 API 调用失败，开始轮询恢复，模型=%s，错误=HTTP %s", self.model, status)
+                    await wait_for_api(config, endpoint=f"{base}/chat/completions",
+                                       proxy=self.proxy, verify=False, trust_env=True)
+                    continue
                 last_exc = e
-                logging.warning(f"API call failed (attempt {attempt + 1}/3): {e}")
+                failures += 1
+                logger.warning("用户模拟器调用失败（第 %d/3 次）: %s", failures, e)
                 continue
 
             reply = self._extract_reply(response)
             if reply:
                 break
-            logging.warning(
-                f"simulator 返回空内容 (attempt {attempt + 1}/3): "
+            failures += 1
+            logger.warning(
+                f"simulator 返回空内容 (attempt {failures}/3): "
                 "主 content 与 reasoning 通道均为空,重试"
             )
         else:
             if last_exc is not None and response is None:
                 raise last_exc
-            logging.warning("simulator 重试 3 次仍为空,判为 simulator 失败,返回 Task_Failed")
+            logger.warning("simulator 重试 3 次仍为空,判为 simulator 失败,返回 Task_Failed")
             reply = "【Task_Failed】"
 
         # 记录本轮对话到历史（user=agent说的，assistant=simulator回复）
@@ -218,6 +242,6 @@ class User_simulator:
                 "prompt_tokens": usage.prompt_tokens,
                 "completion_tokens": usage.completion_tokens,
                 "total_tokens": usage.total_tokens,
-            },
+            } if usage is not None else {},
         }
         api_logger.info(json.dumps(record, ensure_ascii=False))

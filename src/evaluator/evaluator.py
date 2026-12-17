@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Type, TypeVar
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from src.api_health import api_wait_context, api_wait_enabled, execute_with_api_recovery
 from src.evaluator.trajectory import Trajectory, TurnRecord
 
 logger = logging.getLogger("harness_automation")
@@ -466,7 +467,7 @@ class Evaluator:
         prompt = self._build_prompt(trajectory, rubric, window)
         prompt_chars = len(prompt)  # token 代理量,供 eval_step 实验对比开销
 
-        # 直接复用各 client 的 agent.execute:追加 schema 后缀 → 解析 JSON。
+        # 追加 schema 后缀后再请求评估，解析失败仍按原逻辑跳过本轮。
         # 强约束严格合法 JSON:漏逗号是最常见的解析失败源(bug: score 识别失败),
         # 在此把格式纪律顶到模型响应前的最后一屏,尽量在 evaluator 内一次产出合法 JSON;
         # 仅辅以 _parse_json_as 的无损平凡修复(去围栏/尾逗号),不引入猜补式修复或兜底回流。
@@ -482,7 +483,12 @@ class Evaluator:
             "输出前请在心里把 JSON 完整解析一遍,确认无语法错误再给出。"
         )
         try:
-            resp = await eval_agent.execute(prompt + schema_suffix)
+            # 只在 API 恢复后重发评估请求，其他错误仍直接跳过本轮评估。
+            harness, _ = api_wait_context.get()
+            if harness and api_wait_enabled():
+                resp = await execute_with_api_recovery(harness, eval_agent, prompt + schema_suffix, None)
+            else:
+                resp = await eval_agent.execute(prompt + schema_suffix)
             if not resp.success:
                 raise RuntimeError(f"evaluator agent 执行失败: {resp.error_message or resp.stop_reason}")
             result = _parse_json_as(resp.content, EvaluationResult)

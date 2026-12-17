@@ -2,18 +2,32 @@
 
 import asyncio
 import logging
+import os
 import re
 import time
+from contextvars import ContextVar
 
 import httpx
 
-from extract_harness_main_model.extract_harness_main_model import ModelConnection, load_config, load_model
+from src.extract_harness_main_model import ModelConnection, load_config, load_model
 
 logger = logging.getLogger("harness_automation")
+# 限制客户端整轮执行次数（含首次），服务未恢复时的轮询不占用次数。
+MAX_EXECUTION_ATTEMPTS = 5
 POLL_INTERVAL_SECONDS = 60
 PROBE_TIMEOUT_SECONDS = 20
+# 等待进度日志从每 5 分钟一次逐步延长到每 30 分钟一次，探测间隔保持不变。
 LOG_STEP_SECONDS = 5 * 60
 MAX_LOG_INTERVAL_SECONDS = 30 * 60
+# 按任务保存当前 Harness 和各 Agent 的模型配置，避免并发任务探测到其他任务的服务。
+api_wait_context: ContextVar[tuple[str, dict]] = ContextVar("api_wait_context", default=("", {}))
+
+
+def api_wait_enabled() -> bool:
+    # 客户端通过环境变量 API_WAIT_ENABLED 控制等待，默认开启，设为 false 即可关闭等待。
+    enabled = os.getenv("API_WAIT_ENABLED", "true").strip().lower()
+    harness, _ = api_wait_context.get()
+    return "jiuwen" not in harness and enabled not in ("0", "false", "no", "off")
 
 
 def api_error_status(error, status_code: int | None = None) -> int | None:
@@ -21,10 +35,15 @@ def api_error_status(error, status_code: int | None = None) -> int | None:
     if not isinstance(error, str):
         status_code = (getattr(error, "api_error_status", None) or getattr(error, "status_code", None)
                        or getattr(getattr(error, "response", None), "status_code", None))
-        error = str(error) if isinstance(error, Exception) else error.error_message or error.content or ""
-    if status_code is None:
+        error = str(error) if isinstance(error, Exception) else str(error.error_message or error.content or "")
+    if isinstance(status_code, str) and status_code.isdigit():
+        status_code = int(status_code)
+    if not isinstance(status_code, int):
         match = re.search(
-            r"""(?:^|^Agent '[^']+':\s*|\b(?:HTTP|status(?:[ _]?code)?|API error|error code|LLM request failed)["']?[\s:=]+)["']?([4-9]\d\d)\b""",
+            # Grok 的 “(401) from URL” 和 DSH 的 JSON message 共用下方的状态码捕获组。
+            r'(?:\((?=\d{3}\)\s+from\s+https?://)|^\{\s*"message"\s*:\s*"(?=\d{3}\s+\{)|'
+            r"^|^Agent '[^']+':\s*|\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?:[ _]?code)?|"
+            r"""API ?error|error code|LLM request failed)["']?[\s:=]+)["']?([4-9]\d\d)\b""",
             error, re.I,
         )
         status_code = int(match[1]) if match else 0
@@ -53,7 +72,7 @@ def _has_model_output(data, field: str) -> bool:
     return False
 
 
-async def wait_for_api(config: ModelConnection) -> None:
+async def wait_for_api(config: ModelConnection, *, endpoint: str | None = None, **http_options) -> None:
     """用原模型定时发独立短请求，直到服务恢复或任务取消。"""
     base = config.base_url.rstrip("/").removesuffix("/v1")
     api = (config.api or "openai-completions").lower().replace("_", "-")
@@ -78,16 +97,19 @@ async def wait_for_api(config: ModelConnection) -> None:
     if config.api_key and "x-api-key" not in headers:
         headers["Authorization"] = f"Bearer {config.api_key}"
 
+    # 模拟器直接使用 OpenAI 客户端的实际请求地址，兼容自定义路径和代理。
+    url = endpoint or f"{base}/v1/{path}"
+    http_options.setdefault("trust_env", False)
     started_at = last_log = time.monotonic()
     log_interval = LOG_STEP_SECONDS
     polls = 0
-    async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_SECONDS, trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_SECONDS, **http_options) as client:
         while True:
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
             polls += 1
             try:
                 response = await asyncio.wait_for(
-                    client.post(f"{base}/v1/{path}", headers=headers, json=body),
+                    client.post(url, headers=headers, json=body),
                     timeout=PROBE_TIMEOUT_SECONDS,
                 )
                 status = f"HTTP {response.status_code}"
@@ -109,18 +131,33 @@ async def wait_for_api(config: ModelConnection) -> None:
 
 async def wait_for_api_if_needed(harness, agent, error, load_settings=load_config) -> str | None:
     """仅在 API 故障时等待。恢复后返回模型名，其他错误交给客户端原来的重试逻辑。"""
+    # 关闭时不读配置、不发探测请求，沿用各客户端原有的失败处理。
+    if not api_wait_enabled():
+        return None
     status = api_error_status(error)
     if status:
         reason = f"HTTP {status}"
     # OpenClaw SDK 有时只抛出这句错误，未透传上游 HTTP 状态码。
-    elif harness == "openclaw" and getattr(error, "status_code", None) is None and re.fullmatch(
+    elif harness in ("openclaw", "openclaw-tui") and getattr(error, "status_code", None) is None and re.fullmatch(
         r"(?:Agent '[^']+':\s*)?LLM request failed\.?", str(error).strip(), re.I
     ):
         reason = "LLM request failed"
     else:
         return None
     name = getattr(agent, "agent_id", None) or agent.agent_name
-    config = load_model(harness, name, load_settings)
+    # 评估器可单独指定服务。只探测主模型会在评估服务仍不可用时提前重试。
+    _, overrides = api_wait_context.get()
+    override = overrides.get(name)
+    if override and override.base_url and override.model and override.api_key:
+        # Claude Code 和 Codex 的请求协议由客户端固定。
+        api = {"claude-code": "anthropic-messages", "codex": "responses"}.get(harness, override.api)
+        config = ModelConnection(override.base_url, override.api_key, override.model, api, bearer=harness == "claude-code")
+    elif harness == "taichu":
+        # TaiChu 沙箱的 HOME 可能是 /tmp，沿用 CLI 实际使用的配置文件。
+        path = agent.client._agent_configs.get(name) or agent.client.paths.config_file
+        config = load_model(harness, name, lambda _: load_settings(path))
+    else:
+        config = load_model(harness, name, load_settings)
     if config is None:
         return None
     logger.warning("模型 API 调用失败，开始轮询恢复，模型=%s，错误=%s", config.model, reason)
@@ -132,4 +169,28 @@ def log_api_retry(model, agent, query_text):
     """客户端确认需要重发后再打印原请求。"""
     name = getattr(agent, "agent_id", None) or agent.agent_name
     logger.info("重新发起原任务请求，模型=%s，agent=%s，session=%s", model, name, agent.session_name)
-    logger.info("[Q] %s", query_text)
+    # 评估提示词含参考答案和评分标准，不写入主任务日志。
+    if not (agent.session_name or "").startswith("eval_"):
+        logger.info("[Q] %s", query_text)
+
+
+async def execute_with_api_recovery(harness, agent, query_text, options):
+    """适用于没有整轮重试循环的客户端，包括 Codex、DSH、Grok、OpenClaw TUI、Pi 和 TaiChu。
+
+    评估器也用此入口。仅在模型 API 恢复后重发，普通失败直接返回或抛出。
+    """
+    # 服务恢复后重新提交本轮输入，已执行过的工具可能再次执行。
+    for attempt in range(1, MAX_EXECUTION_ATTEMPTS + 1):
+        try:
+            result = await agent.execute(query_text, options=options)
+        except Exception as exc:
+            if attempt == MAX_EXECUTION_ATTEMPTS or not (model := await wait_for_api_if_needed(harness, agent, exc)):
+                raise
+        else:
+            # 有些客户端把 API 错误写在返回结果里，调用本身不会抛异常。
+            if result.success or attempt == MAX_EXECUTION_ATTEMPTS:
+                return result
+            model = await wait_for_api_if_needed(harness, agent, result)
+            if not model:
+                return result
+        log_api_retry(model, agent, query_text)
