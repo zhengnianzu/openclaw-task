@@ -289,6 +289,14 @@ class CodexAgent:
         return thread
 
     async def _run_turn(self, turn, timeout):
+        """执行一轮 Codex 任务，并处理超时后的退出问题。
+
+        Codex SDK 在后台线程中等待模型返回结果。
+        如果超时后直接取消等待，后台线程可能无法退出，
+        导致任务已经报错，但整个进程仍然卡住。
+
+        因此超时后先通知 Codex 停止执行，再等待后台线程结束。
+        """
         run = asyncio.create_task(turn.run())
         try:
             # 网关等待 API 恢复的时间也算在本轮超时内。
