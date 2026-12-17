@@ -744,7 +744,7 @@ class TaichuAgentManager:
 # ---------------------------------------------------------------------------
 
 def make_taichu_execute(_client):
-    """仅在模型 API 恢复且本轮未记录工具调用时重试。"""
+    """仅在模型 API 恢复后重试。"""
     async def execute(agent, query_text, options):
         result = await execute_with_api_recovery("taichu", agent, query_text, options)
         if not result.success:

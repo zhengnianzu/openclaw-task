@@ -331,13 +331,10 @@ async def execute_queries(
                 trajectory, evaluator, agent=agent, before_history=before_history,
             )
 
-            if multi_turn is not None:
-                user_reply = query_simulator.chat(
-                    agent_reply + bg_notice, evaluator_feedback=evaluator_feedback,
-                    multi_turn=multi_turn, remaining_turns=max_turn - turn,
-                )
-            else:
-                user_reply = query_simulator.chat(agent_reply + bg_notice, evaluator_feedback=evaluator_feedback)
+            user_reply = await query_simulator.achat(
+                agent_reply + bg_notice, evaluator_feedback=evaluator_feedback,
+                multi_turn=multi_turn, remaining_turns=max_turn - turn,
+            )
             logger.debug("[S%d] %s", turn, user_reply)
 
             # 空 user_reply 绝不能原样作为下一轮 current_query 下发给网关

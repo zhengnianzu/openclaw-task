@@ -98,8 +98,6 @@ _HISTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 class OpenclawLocalError(RuntimeError):
     """OpenClaw 原生配置、CLI 或执行结果不可用。"""
 
-    retry_safe = False
-
 
 # ============================================================================
 # OpenclawLocalWorkspaceManager
@@ -511,16 +509,6 @@ class OpenclawLocalAgent:
         if previous_ids is None:
             return []
         try:
-            # 首轮 401 时 CLI 可能只返回错误。用启动时传入的会话键找回原生 ID。
-            if not self._native_session_id and OC_TUI_VERSION == "2026.10.6":
-                database = Path.home() / ".openclaw" / "agents" / self.agent_name / "agent" / "openclaw-agent.sqlite"
-                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
-                    row = connection.execute(
-                        "SELECT current_session_id FROM session_nodes WHERE session_key=?",
-                        (f"agent:{self.agent_name}:{self.session_key}",),
-                    ).fetchone()
-                if row:
-                    self._native_session_id = row[0]
             messages = [
                 row["message"]
                 for row in self._history()
@@ -556,19 +544,14 @@ class OpenclawLocalAgent:
                 ),
                 timeout=timeout,
             )
-            # 首轮失败也要先拿到会话 ID，才能检查本轮工具记录。
-            meta = data.get("meta") if isinstance(data, dict) else None
-            agent_meta = meta.get("agentMeta") if isinstance(meta, dict) else None
-            if not isinstance(agent_meta, dict):
-                agent_meta = {}
-            self._native_session_id = agent_meta.get("sessionId") or self._native_session_id
-            content, meta = self._parse_result(data)
-        except OpenclawLocalError as exc:
-            exc.retry_safe = not self._extract_new_tool_calls(previous_ids) and not self._evidence_incomplete
-            raise
         finally:
             self._discard_message_file(message_file)
 
+        content, meta = self._parse_result(data)
+        agent_meta = meta.get("agentMeta") or {}
+        if not isinstance(agent_meta, dict):
+            agent_meta = {}
+        self._native_session_id = agent_meta.get("sessionId")
         self._initialized = True
 
         return ExecutionResult(

@@ -5,8 +5,7 @@ import logging
 import os
 import re
 import time
-from pathlib import Path
-from urllib.parse import urlsplit
+from contextvars import ContextVar
 
 import httpx
 
@@ -20,13 +19,14 @@ PROBE_TIMEOUT_SECONDS = 20
 # 等待进度日志从每 5 分钟一次逐步延长到每 30 分钟一次，探测间隔保持不变。
 LOG_STEP_SECONDS = 5 * 60
 MAX_LOG_INTERVAL_SECONDS = 30 * 60
-# 任务进程维护的沙箱内标记文件。文件存在时，网关跳过当前任务的 API 恢复等待。
-PROXY_WAIT_DISABLED = Path(__file__).resolve().parents[1] / "logs" / ".disable_api_wait"
+api_wait_context: ContextVar[tuple[str, dict]] = ContextVar("api_wait_context", default=("", {}))
 
 
 def api_wait_enabled() -> bool:
-    # 客户端和网关共用环境变量 API_WAIT_ENABLED，默认开启，设为 false 即可关闭等待。
-    return os.getenv("API_WAIT_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+    # 客户端通过环境变量 API_WAIT_ENABLED 控制等待，默认开启，设为 false 即可关闭等待。
+    enabled = os.getenv("API_WAIT_ENABLED", "true").strip().lower()
+    harness, _ = api_wait_context.get()
+    return "jiuwen" not in harness and enabled not in ("0", "false", "no", "off")
 
 
 def api_error_status(error, status_code: int | None = None) -> int | None:
@@ -71,47 +71,40 @@ def _has_model_output(data, field: str) -> bool:
     return False
 
 
-async def wait_for_api(config: ModelConnection) -> None:
+async def wait_for_api(config: ModelConnection, *, endpoint: str | None = None, **http_options) -> None:
     """用原模型定时发独立短请求，直到服务恢复或任务取消。"""
     base = config.base_url.rstrip("/").removesuffix("/v1")
     api = (config.api or "openai-completions").lower().replace("_", "-")
+    body = {
+        "model": config.model, "max_tokens": 16,
+        "messages": [{"role": "user", "content": "Reply OK"}],
+    }
     # 由这里控制轮询间隔，沙箱网关每次探测只转发一次。
     headers = {"X-OpenClaw-Health-Probe": "1"}
     if api in ("anthropic", "anthropic-messages", "messages", "@ai-sdk/anthropic"):
-        path = "messages"
+        path, field = "messages", "content"
         headers["anthropic-version"] = "2023-06-01"
         if config.api_key and not config.bearer:
             headers["x-api-key"] = config.api_key
     elif api in ("openai-responses", "codex-responses", "responses"):
-        path = "responses"
+        path, field = "responses", "output"
+        body = {"model": config.model, "input": "Reply OK", "max_output_tokens": 16}
     elif api in ("openai", "openai-completions", "chat-completions", "@ai-sdk/openai-compatible"):
-        path = "chat/completions"
+        path, field = "chat/completions", "choices"
     else:
         raise ValueError(f"不支持的模型 API 协议: {api}")
     if config.api_key and "x-api-key" not in headers:
         headers["Authorization"] = f"Bearer {config.api_key}"
-    await poll_api(f"{base}/v1/{path}", headers, config.model)
 
-
-async def poll_api(url, headers, model, *, is_disconnected=None, verify=True, trust_env=False) -> bool:
-    """客户端和网关共用短请求探测。网关直连原上游，避免探测再次触发等待。"""
-    path = urlsplit(url).path
-    if path.endswith("/responses"):
-        field = "output"
-        body = {"model": model, "input": "Reply OK", "max_output_tokens": 16}
-    else:
-        field = "content" if path.endswith("/messages") else "choices"
-        body = {"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "Reply OK"}]}
-
+    # 模拟器直接使用 OpenAI 客户端的实际请求地址，兼容自定义路径和代理。
+    url = endpoint or f"{base}/v1/{path}"
+    http_options.setdefault("trust_env", False)
     started_at = last_log = time.monotonic()
     log_interval = LOG_STEP_SECONDS
     polls = 0
-    async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_SECONDS, verify=verify, trust_env=trust_env) as client:
+    async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_SECONDS, **http_options) as client:
         while True:
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
-            # 等待期间客户端可能已超时退出，网关应停止为旧请求探测。
-            if is_disconnected and await is_disconnected():
-                return False
             polls += 1
             try:
                 response = await asyncio.wait_for(
@@ -125,12 +118,12 @@ async def poll_api(url, headers, model, *, is_disconnected=None, verify=True, tr
             now = time.monotonic()
             if _has_model_output(data, field):
                 logger.info("模型 API 恢复，模型=%s，轮询 %d 次，等待 %.1f 秒，%s",
-                            model, polls, now - started_at, status)
-                return True
+                            config.model, polls, now - started_at, status)
+                return
             # 仅拉长进度日志间隔，探测始终每分钟一次。
             if now - last_log >= log_interval:
                 logger.info("模型 API 仍未恢复，模型=%s，轮询 %d 次，等待 %.1f 秒，最近一次=%s",
-                            model, polls, now - started_at, status)
+                            config.model, polls, now - started_at, status)
                 last_log = now
                 log_interval = min(log_interval + LOG_STEP_SECONDS, MAX_LOG_INTERVAL_SECONDS)
 
@@ -151,7 +144,14 @@ async def wait_for_api_if_needed(harness, agent, error, load_settings=load_confi
     else:
         return None
     name = getattr(agent, "agent_id", None) or agent.agent_name
-    if harness == "taichu":
+    # 评估器可单独指定服务。只探测主模型会在评估服务仍不可用时提前重试。
+    _, overrides = api_wait_context.get()
+    override = overrides.get(name)
+    if override and override.base_url and override.model and override.api_key:
+        # Claude Code 和 Codex 的请求协议由客户端固定。
+        api = {"claude-code": "anthropic-messages", "codex": "responses"}.get(harness, override.api)
+        config = ModelConnection(override.base_url, override.api_key, override.model, api, bearer=harness == "claude-code")
+    elif harness == "taichu":
         # TaiChu 沙箱的 HOME 可能是 /tmp，沿用 CLI 实际使用的配置文件。
         path = agent.client._agent_configs.get(name) or agent.client.paths.config_file
         config = load_model(harness, name, lambda _: load_settings(path))
@@ -168,29 +168,25 @@ def log_api_retry(model, agent, query_text):
     """客户端确认需要重发后再打印原请求。"""
     name = getattr(agent, "agent_id", None) or agent.agent_name
     logger.info("重新发起原任务请求，模型=%s，agent=%s，session=%s", model, name, agent.session_name)
-    logger.info("[Q] %s", query_text)
+    # 评估提示词含参考答案和评分标准，不写入主任务日志。
+    if not (agent.session_name or "").startswith("eval_"):
+        logger.info("[Q] %s", query_text)
 
 
 async def execute_with_api_recovery(harness, agent, query_text, options):
     """适用于没有整轮重试循环的客户端，包括 Codex、DSH、Grok、OpenClaw TUI、Pi 和 TaiChu。
 
-    仅在模型 API 恢复后重发，普通失败直接返回或抛出。
+    评估器也用此入口。仅在模型 API 恢复后重发，普通失败直接返回或抛出。
     """
-    # 网关只重发失败的模型请求。错误传到客户端后，重跑整轮可能重复执行写文件等操作。
+    # 服务恢复后重新提交本轮输入，已执行过的工具可能再次执行。
     for attempt in range(1, MAX_EXECUTION_ATTEMPTS + 1):
         try:
             result = await agent.execute(query_text, options=options)
         except Exception as exc:
-            # OpenClaw TUI 失败时通过异常传递工具检查结果。
-            if not getattr(exc, "retry_safe", True):
-                raise
             if attempt == MAX_EXECUTION_ATTEMPTS or not (model := await wait_for_api_if_needed(harness, agent, exc)):
                 raise
         else:
             if result.success or attempt == MAX_EXECUTION_ATTEMPTS:
-                return result
-            # Grok 读取失败时返回 None，TaiChu 的工具列表可能为空但证据不完整。
-            if result.tool_calls != [] or getattr(result, "evidence_incomplete", False):
                 return result
             model = await wait_for_api_if_needed(harness, agent, result)
             if not model:

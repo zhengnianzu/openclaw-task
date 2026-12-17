@@ -30,7 +30,7 @@ from typing import Any, Dict, Optional
 
 from user_simulator import User_simulator
 
-from src.api_health import PROXY_WAIT_DISABLED, api_wait_enabled
+from src.api_health import api_wait_context
 from src.config import AutomationConfig, ConfigLoader, load_agent_model_configs
 from scripts.task_status import run_stats
 
@@ -91,6 +91,7 @@ def setup_logger(config_file: Optional[str] = None) -> logging.Logger:
 
     logger.addHandler(fh)
     logger.addHandler(ch)
+    logger.propagate = False  # 已有控制台输出，避免根日志再打印一次。
     return logger
 
 
@@ -771,21 +772,16 @@ async def main(
     if harness_type:
         config.harness_type = harness_type
 
-    # Hive 先启动独立网关，网关拿不到任务的 harness_type。
-    # Jiuwen 沿用原有错误处理，即使全局开启等待，也要通过标记文件通知网关跳过。
-    if "jiuwen" in config.harness_type or not api_wait_enabled():
-        PROXY_WAIT_DISABLED.touch()
-    else:
-        # 清除旧标记，避免本次任务误用上次的禁用状态。
-        PROXY_WAIT_DISABLED.unlink(missing_ok=True)
-
     automation = HarnessAutomation(config)
+    # 评估器按当前 Harness 和自己的模型配置探测服务。
+    token = api_wait_context.set((automation.harness_type, automation.agent_overrides))
     try:
         results = await automation.run()
     except Exception:
         logger.exception("任务执行过程中出现异常,仍将执行统计兜底")
         raise
     finally:
+        api_wait_context.reset(token)
         run_stats(config_file=config_file, traj_stats_result=traj_stats_result, harness_type=config.harness_type)
         logger.info("任务统计已写入: %s", traj_stats_result)
 

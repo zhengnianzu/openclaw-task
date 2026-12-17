@@ -54,7 +54,7 @@ class ExecutionResult:
     requestId: Optional[str] = None
     num_turns: Optional[int] = None
     modelUsage: Optional[Dict[str, Any]] = field(default=None)
-    tool_calls: Optional[List[ToolCall]] = field(default_factory=list)
+    tool_calls: List[ToolCall] = field(default_factory=list)
 
 
     def model_copy(
@@ -97,7 +97,7 @@ class _AgentDefaults:
     cwd: Path
 
 
-def extract_tool_calls_grok(session_id: Optional[str], cwd: Path) -> Optional[List[ToolCall]]:
+def extract_tool_calls_grok(session_id: str, cwd: Path) -> List[ToolCall]:
     """从 Grok session 的 chat_history.jsonl 提取**本轮新增**的工具调用轨迹。
     
     通过 prompt_index 定位最后一轮对话，只提取该轮的工具调用（避免累积历史轮次）。
@@ -107,22 +107,16 @@ def extract_tool_calls_grok(session_id: Optional[str], cwd: Path) -> Optional[Li
         cwd: 当前工作目录，用于计算 session 存储路径
         
     Returns:
-        本轮新增的工具调用列表。None 表示无法确认本轮是否执行过工具。
+        本轮新增的工具调用列表（按时间顺序）
     """
     # 按 CLI 使用的 GROK_HOME 和编码后的工作目录查找轨迹，避免绝对路径覆盖 sessions 目录。
     cwd_encoded = quote(str(cwd), safe="")
     directory = resolve_grok_home() / "sessions" / cwd_encoded
-    if not session_id:
-        # 首轮失败时 CLI 可能不返回 ID。只接受当前会话独立工作目录下唯一的轨迹。
-        histories = list(directory.glob("*/chat_history.jsonl"))
-        if len(histories) != 1:
-            return None
-        session_id = histories[0].parent.name
     chat_history_path = directory / session_id / "chat_history.jsonl"
     
     if not chat_history_path.exists():
         logger.debug("chat_history.jsonl 不存在: %s", chat_history_path)
-        return None
+        return []
     
     # 第一遍扫描：找出最后一个 user 消息的 prompt_index
     last_prompt_index = None
@@ -140,11 +134,11 @@ def extract_tool_calls_grok(session_id: Optional[str], cwd: Path) -> Optional[Li
                     continue
     except Exception as exc:
         logger.warning("扫描 prompt_index 失败: %s", exc)
-        return None
+        return []
     
     if last_prompt_index is None:
         logger.debug("未找到 prompt_index，无法确定本轮边界")
-        return None
+        return []
     
     # 第二遍扫描：只提取 last_prompt_index 之后的工具调用
     tool_calls = []
@@ -162,9 +156,6 @@ def extract_tool_calls_grok(session_id: Optional[str], cwd: Path) -> Optional[Li
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
-                    if in_target_turn:
-                        # 损坏的这行可能就是工具调用，不能把本轮判为可安全重发。
-                        return None
                     continue
                 
                 msg_type = msg.get("type")
@@ -214,7 +205,6 @@ def extract_tool_calls_grok(session_id: Optional[str], cwd: Path) -> Optional[Li
     
     except Exception as exc:
         logger.warning("解析 chat_history.jsonl 失败: %s", exc)
-        return None
     
     logger.debug(
         "Grok 本轮工具调用: session=%s prompt_index=%s tool_calls=%d",
@@ -416,10 +406,13 @@ class GrokAgent:
         success = error_msg is None
         stop_reason = parsed.get("stopReason", "end_turn")
         
-        # 工具执行后提交结果时也可能遇到 API 故障，失败时同样要查本轮轨迹。
-        tool_calls = None
-        if self._grok_session_id or not success:
-            tool_calls = extract_tool_calls_grok(self._grok_session_id, cwd)
+        # 提取工具调用轨迹
+        tool_calls = []
+        if success and native_session_id:
+            try:
+                tool_calls = extract_tool_calls_grok(native_session_id, cwd)
+            except Exception as exc:
+                logger.debug("提取工具调用失败: %s", exc)
         
         return ExecutionResult(
             success=success,
@@ -432,8 +425,7 @@ class GrokAgent:
             requestId=parsed.get("requestId"),
             num_turns=parsed.get("num_turns"),
             modelUsage=parsed.get("modelUsage"),
-            # 成功时沿用列表格式。失败时保留 None，避免把缺失的轨迹当作零次工具调用。
-            tool_calls=(tool_calls or []) if success else tool_calls,
+            tool_calls=tool_calls,
         )
 
 
