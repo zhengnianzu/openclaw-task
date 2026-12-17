@@ -18,7 +18,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
+from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
 
@@ -107,11 +109,10 @@ def extract_tool_calls_grok(session_id: str, cwd: Path) -> List[ToolCall]:
     Returns:
         本轮新增的工具调用列表（按时间顺序）
     """
-    # Grok 使用 URL 编码的 cwd 作为 session 存储的子目录名
-    # 例如 /root -> %2Froot
-    cwd_encoded = str(cwd).replace("/", "%2F")
-    grok_home = resolve_grok_home()
-    chat_history_path = grok_home / "sessions" / cwd_encoded / session_id / "chat_history.jsonl"
+    # 按 CLI 使用的 GROK_HOME 和编码后的工作目录查找轨迹，避免绝对路径覆盖 sessions 目录。
+    cwd_encoded = quote(str(cwd), safe="")
+    directory = resolve_grok_home() / "sessions" / cwd_encoded
+    chat_history_path = directory / session_id / "chat_history.jsonl"
     
     if not chat_history_path.exists():
         logger.debug("chat_history.jsonl 不存在: %s", chat_history_path)
@@ -592,7 +593,7 @@ class GrokAgentManager:
 async def execute_grok(agent: GrokAgent, query_text: str, options):
     """执行一次查询并标记非正常结束结果。"""
 
-    result = await agent.execute(query_text, options=options)
+    result = await execute_with_api_recovery("grok", agent, query_text, options)
     if result.success and result.content:
         incomplete = (result.stop_reason or "end_turn") != "end_turn"
         return result, incomplete

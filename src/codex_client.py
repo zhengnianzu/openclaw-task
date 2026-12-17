@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 
+from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
 
@@ -547,8 +548,7 @@ def make_codex_get_agent(
 
 def make_codex_execute_with_retry(_client: CodexClient):
     async def execute_with_retry(agent: CodexAgent, query_text: str, options):
-        # Codex turn 可能已产生文件副作用，同一请求不在内部自动重放。
-        result = await agent.execute(query_text, options=options)
+        result = await execute_with_api_recovery("codex", agent, query_text, options)
         if result.success and result.content:
             incomplete = (result.stop_reason or "complete") != "complete"
             return result, incomplete

@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 import yaml
 from deepseek_harness import DeepSeekHarness, RunResult
 
+from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.dsh_stream_bridge import DshNonstreamBridge
 from src.workspace import BaseWorkspaceManager, copy_path
@@ -241,6 +242,10 @@ def _turn_error(events: List[Dict[str, Any]], finish_reason: Optional[str]) -> s
         reason = data.get("reason") if isinstance(data, dict) else None
         if not isinstance(reason, dict):
             break
+        # DSH 可能把 HTTP 状态码和错误描述分开返回，转成文本时要保留状态码。
+        status = reason.get("statusCode") or reason.get("status_code")
+        if status:
+            return f"HTTP {status}: {reason.get('message') or reason.get('detail') or reason.get('error') or ''}"
         for key in ("message", "detail", "error"):
             value = reason.get(key)
             if value:
@@ -704,7 +709,7 @@ class DshAgentManager:
 
 
 async def execute_dsh(agent: DshAgent, query_text: str, options):
-    result = await agent.execute(query_text, options=options)
+    result = await execute_with_api_recovery("dsh", agent, query_text, options)
     if result.success and result.content:
         incomplete = (result.stop_reason or "complete") != "complete"
         return result, incomplete

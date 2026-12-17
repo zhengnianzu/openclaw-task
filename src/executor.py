@@ -331,13 +331,12 @@ async def execute_queries(
                 trajectory, evaluator, agent=agent, before_history=before_history,
             )
 
-            if multi_turn is not None:
-                user_reply = query_simulator.chat(
-                    agent_reply + bg_notice, evaluator_feedback=evaluator_feedback,
-                    multi_turn=multi_turn, remaining_turns=max_turn - turn,
-                )
-            else:
-                user_reply = query_simulator.chat(agent_reply + bg_notice, evaluator_feedback=evaluator_feedback)
+            # 模拟器遇到 API 故障时异步等待恢复，随后只重试生成用户回复，不重跑本轮主 Agent。
+            # 未配置 multi_turn 时，模拟器会忽略 remaining_turns，因此两种情况共用同一入口。
+            user_reply = await query_simulator.achat(
+                agent_reply + bg_notice, evaluator_feedback=evaluator_feedback,
+                multi_turn=multi_turn, remaining_turns=max_turn - turn,
+            )
             logger.debug("[S%d] %s", turn, user_reply)
 
             # 空 user_reply 绝不能原样作为下一轮 current_query 下发给网关

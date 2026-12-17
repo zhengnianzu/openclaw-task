@@ -30,6 +30,7 @@ from typing import Any, Dict, Optional
 
 from user_simulator import User_simulator
 
+from src.api_health import api_wait_context
 from src.config import AutomationConfig, ConfigLoader, load_agent_model_configs
 from scripts.task_status import run_stats
 
@@ -90,6 +91,7 @@ def setup_logger(config_file: Optional[str] = None) -> logging.Logger:
 
     logger.addHandler(fh)
     logger.addHandler(ch)
+    logger.propagate = False  # 已有控制台输出，避免根日志再打印一次。
     return logger
 
 
@@ -771,12 +773,15 @@ async def main(
         config.harness_type = harness_type
 
     automation = HarnessAutomation(config)
+    # 评估器按当前 Harness 和自己的模型配置探测服务。
+    token = api_wait_context.set((automation.harness_type, automation.agent_overrides))
     try:
         results = await automation.run()
     except Exception:
         logger.exception("任务执行过程中出现异常,仍将执行统计兜底")
         raise
     finally:
+        api_wait_context.reset(token)
         run_stats(config_file=config_file, traj_stats_result=traj_stats_result, harness_type=config.harness_type)
         logger.info("任务统计已写入: %s", traj_stats_result)
 

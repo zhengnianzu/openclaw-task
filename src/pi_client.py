@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
 
@@ -336,10 +337,11 @@ class PiAgent:
             success=success,
             content=content,
             stop_reason=stop_reason,
+            # stopReason 只说明执行为何结束，判断是否需要等待还要看 errorMessage 里的状态码。
             error_message=(
                 None
                 if success
-                else f"Pi 未正常完成: stopReason={raw_stop_reason}"
+                else final_message.get("errorMessage") or f"Pi 未正常完成: stopReason={raw_stop_reason}"
             ),
             usage=(
                 final_message.get("usage")
@@ -605,11 +607,11 @@ def make_pi_get_agent(client: PiClient):
 
 
 def make_pi_execute_with_retry(_client: PiClient):
-    """创建统一执行器回调；保留接口名称，但失败时不自动重放。"""
+    """创建统一执行器回调，仅在模型 API 恢复后重试。"""
 
     async def execute_with_retry(agent: PiAgent, query_text: str, options):
         """执行一次 prompt，返回结果及轨迹证据是否不完整。"""
-        result = await agent.execute(query_text, options=options)
+        result = await execute_with_api_recovery("pi", agent, query_text, options)
         if result.success and result.content:
             incomplete = (result.stop_reason or "complete") != "complete"
             return result, incomplete

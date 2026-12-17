@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.api_health import log_api_retry, wait_for_api_if_needed
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
 
@@ -99,11 +100,15 @@ def _event_error_message(event: Dict[str, Any]) -> Optional[str]:
         # 可读信息在 data.message,依次回退顶层 message/name。
         data = value.get("data")
         data = data if isinstance(data, dict) else {}
+        # OpenCode 的状态码可能在 error.data 或 error 中，只取 message 会漏掉它。
+        status = data.get("statusCode") or value.get("statusCode")
         value = (
             data.get("message")
             or value.get("message")
             or value.get("name")
         )
+        if status:
+            value = f"HTTP {status}: {value}"
         ref = data.get("ref")
         if ref:
             value = f"{value} (ref={ref})"
@@ -566,6 +571,9 @@ def make_opencode_execute_with_retry(client: OpenCodeClient):
                 last_exc = exc
                 if attempt >= EXECUTION_MAX_ATTEMPTS:
                     raise
+                if model := await wait_for_api_if_needed("opencode", agent, exc):
+                    log_api_retry(model, agent, query_text)
+                    continue
                 logger.warning(
                     "调用失败 (第 %d/%d 次): %s; %ds 后重试",
                     attempt,

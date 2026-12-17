@@ -24,7 +24,7 @@
                 ├── session_workspaces/       # taichu 为每个 session 自动创建
                 └── memory/
 
-不在客户端重试：单轮失败直接上报，taichu 自身的续接/恢复预算由 ``--max-turns`` 控制。
+模型 API 故障由客户端等待恢复，taichu 自身的续接预算由 ``--max-turns`` 控制。
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 
+from src.api_health import execute_with_api_recovery
 from src.workspace import BaseWorkspaceManager, copy_path
 
 logger = logging.getLogger("harness_automation")
@@ -559,7 +560,8 @@ class TaichuAgent:
                 )
                 # 真实原因在 ledger 的 model_output.error_message；stderr 多是 plugin diagnostics 噪声。
                 if summary.provider_errors:
-                    failure_message += f": {summary.provider_errors[-1][:400]}"
+                    # 模型报错拼到其他错误信息后，状态码就不在行首了，用 API error 标明它的位置。
+                    failure_message += f": API error: {summary.provider_errors[-1][:400]}"
                 elif stderr_text:
                     noise = ("taichu-cli plugin diagnostics",)
                     lines = [line for line in stderr_text.splitlines()
@@ -762,13 +764,9 @@ class TaichuAgentManager:
 # ---------------------------------------------------------------------------
 
 def make_taichu_execute(_client):
-    """适配统一执行器：失败直接抛出，不做客户端重放。
-
-    taichu 自身带 completion-recovery 轮次，其预算由 ``--max-turns`` 控制；
-    在适配器里再重试会把有副作用的工具调用重复执行，因此这里只执行一次。
-    """
+    """仅在模型 API 恢复后重试。"""
     async def execute(agent, query_text, options):
-        result = await agent.execute(query_text, options)
+        result = await execute_with_api_recovery("taichu", agent, query_text, options)
         if not result.success:
             raise TaichuHarnessError(result.error_message or "TaiChu 执行失败")
         if not result.content:

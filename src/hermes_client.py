@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from run_agent import AIAgent as _AIAgent  # noqa: F401
 
 from src.workspace import BaseWorkspaceManager, copy_path
+from src.api_health import log_api_retry, wait_for_api_if_needed
 from src.config import AgentModelConfig, warn_agent_model_conflict
 
 logger = logging.getLogger("harness_automation")
@@ -787,6 +788,9 @@ def make_hermes_execute_with_retry(client: HermesClient):
                 last_exc = e
                 if attempt >= EXECUTION_MAX_ATTEMPTS:
                     raise
+                if model := await wait_for_api_if_needed("hermes", agent, e):
+                    log_api_retry(model, agent, query_text)
+                    continue
                 logger.warning(
                     "调用失败 (第 %d/%d 次): %s; %ds 后重试",
                     attempt, EXECUTION_MAX_ATTEMPTS, e, EXECUTION_RETRY_WAIT_SECONDS,
