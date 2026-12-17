@@ -5,8 +5,6 @@ import logging
 import os
 import re
 import time
-from contextlib import contextmanager, suppress
-from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -25,75 +23,6 @@ PROXY_WAIT_DISABLED = Path(__file__).resolve().parents[1] / "logs" / ".disable_a
 
 def api_wait_enabled() -> bool:
     return os.getenv("API_WAIT_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
-
-
-def _wait_file(turn_id: str) -> Path:
-    # 网关和客户端是独立进程。只用本轮 ID 的摘要命名，不记录请求内容。
-    return PROXY_WAIT_DISABLED.with_name(".api_wait_" + sha256(turn_id.encode()).hexdigest())
-
-
-def _wait_state(path: Path, now: float) -> tuple[float, int]:
-    """每轮只保留累计等待秒数、更新时间和并发等待数。"""
-    if not path.exists():
-        return 0.0, 0
-    total, updated, count = path.read_text(encoding="ascii").split()
-    active = int(count)
-    # 网关每次探测都刷新状态，异常退出后最多抵扣一个轮询周期及探测超时。
-    elapsed = min(max(0, now - float(updated)), POLL_INTERVAL_SECONDS + PROBE_TIMEOUT_SECONDS)
-    return float(total) + (elapsed if active else 0), active
-
-
-@contextmanager
-def record_api_wait(turn_id: str | None):
-    if not turn_id:
-        yield
-        return
-    path = _wait_file(turn_id)
-
-    def update(delta):
-        try:
-            now = time.monotonic()
-            total, active = _wait_state(path, now)
-            if not active and delta < 0:  # 客户端已清理本轮状态
-                return
-            path.parent.mkdir(exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(f"{total} {now} {active + delta}", encoding="ascii")
-            tmp.replace(path)
-        except (OSError, ValueError) as exc:
-            logger.warning("无法更新 API 等待时间: %s", exc)
-
-    update(1)
-    try:
-        yield
-    finally:
-        update(-1)
-
-
-async def wait_with_api_pause(task: asyncio.Task, timeout: float | None, turn_id: str):
-    """原期限到达后再扣除网关等待，超时或取消时保留任务让客户端先中断 SDK。"""
-    path = _wait_file(turn_id)
-    start = time.monotonic()
-    try:
-        done, _ = await asyncio.wait({task}, timeout=timeout)
-        if done:
-            return task.result()
-        while timeout is not None and api_wait_enabled():
-            now = time.monotonic()
-            try:
-                paused, _ = _wait_state(path, now)
-            except (OSError, ValueError) as exc:
-                raise asyncio.TimeoutError from exc
-            remaining = timeout - (now - start - paused)
-            if remaining <= 0:
-                break
-            if task.done():
-                return task.result()
-            await asyncio.wait({task}, timeout=max(0.1, remaining))
-        raise asyncio.TimeoutError
-    finally:
-        with suppress(OSError):
-            path.unlink(missing_ok=True)
 
 
 def api_error_status(error) -> int | None:
@@ -160,7 +89,7 @@ async def wait_for_api(config: ModelConnection) -> None:
     await poll_api(f"{base}/v1/{path}", headers, config.model)
 
 
-async def poll_api(url, headers, model, *, is_disconnected=None, verify=True, trust_env=False, turn_id=None) -> bool:
+async def poll_api(url, headers, model, *, is_disconnected=None, verify=True, trust_env=False) -> bool:
     """客户端和网关共用短请求探测。网关直连原上游，避免探测再次触发等待。"""
     path = urlsplit(url).path
     if path.endswith("/responses"):
@@ -175,20 +104,19 @@ async def poll_api(url, headers, model, *, is_disconnected=None, verify=True, tr
     polls = 0
     async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_SECONDS, verify=verify, trust_env=trust_env) as client:
         while True:
-            with record_api_wait(turn_id):
-                await asyncio.sleep(POLL_INTERVAL_SECONDS)
-                if is_disconnected and await is_disconnected():
-                    return False
-                polls += 1
-                try:
-                    response = await asyncio.wait_for(
-                        client.post(url, headers=headers, json=body),
-                        timeout=PROBE_TIMEOUT_SECONDS,
-                    )
-                    status = f"HTTP {response.status_code}"
-                    data = response.json() if response.is_success else None
-                except (httpx.RequestError, asyncio.TimeoutError, ValueError) as exc:
-                    status, data = type(exc).__name__, None
+            await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            if is_disconnected and await is_disconnected():
+                return False
+            polls += 1
+            try:
+                response = await asyncio.wait_for(
+                    client.post(url, headers=headers, json=body),
+                    timeout=PROBE_TIMEOUT_SECONDS,
+                )
+                status = f"HTTP {response.status_code}"
+                data = response.json() if response.is_success else None
+            except (httpx.RequestError, asyncio.TimeoutError, ValueError) as exc:
+                status, data = type(exc).__name__, None
             now = time.monotonic()
             if _has_model_output(data, field):
                 logger.info("模型 API 恢复，模型=%s，轮询 %d 次，等待 %.1f 秒，%s",

@@ -186,17 +186,6 @@ def _non_stream_limits(req: Request) -> tuple[int, float]:
     return MAX_RETRIES, 500.0
 
 
-def _codex_turn_id(req: Request) -> str | None:
-    # 只暂停本轮主请求的计时，辅助请求不能延长执行期限。
-    try:
-        meta = json.loads(req.headers.get("x-codex-turn-metadata", "{}"))
-    except ValueError:
-        return None
-    if isinstance(meta, dict) and meta.get("request_kind") == "turn" and isinstance(meta.get("turn_id"), str):
-        return meta["turn_id"]
-    return None
-
-
 def _with_api_recovery(handler):
     """仅在向客户端发送响应前重发当前模型请求，保留本轮已执行的工具结果。"""
     @wraps(handler)
@@ -210,7 +199,7 @@ def _with_api_recovery(handler):
             model = headers["Model-Id"]
             logging.warning("模型 API 调用失败，开始轮询恢复，模型=%s，HTTP %d", model, response.status_code)
             ready = await poll_api(url, headers, model, is_disconnected=req.is_disconnected,
-                                   verify=_ssl_verify(), trust_env=TRUST_ENV, turn_id=_codex_turn_id(req))
+                                   verify=_ssl_verify(), trust_env=TRUST_ENV)
             if not ready or await req.is_disconnected():
                 break
             logging.info("重新发起当前模型请求，模型=%s，原请求 ID=%s", model, req.state.request_id)

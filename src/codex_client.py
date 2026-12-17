@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 
-from src.api_health import execute_with_api_recovery, wait_with_api_pause
+from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
 
@@ -291,7 +291,8 @@ class CodexAgent:
     async def _run_turn(self, turn, timeout):
         run = asyncio.create_task(turn.run())
         try:
-            return await wait_with_api_pause(run, timeout, turn.id)
+            # 超时后先通知 SDK 中断，保留 run 接收结束通知。
+            return await asyncio.wait_for(asyncio.shield(run), timeout=timeout)
         except (Exception, asyncio.CancelledError):
             # 先中断再等通知。中断失败时保留订阅，SDK 关闭时会唤醒仍在等消息的线程。
             self._client._interrupted.append(run)
