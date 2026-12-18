@@ -222,7 +222,7 @@ class HarnessAutomation:
             self.workspace_manager = JiuwenSwarmWorkspaceManager("~/.jiuwenswarm/agent/workspace")
         elif self.harness_type == "taichu":
             from src.taichu_client import TaichuWorkspaceManager
-            self.workspace_manager = TaichuWorkspaceManager()
+            self.workspace_manager = TaichuWorkspaceManager(platform=self.config.system.platform)
         else:
             from src.openclaw_client import OpenclawWorkspaceManager
             self.workspace_manager = OpenclawWorkspaceManager("~/.openclaw/workspace")
@@ -672,7 +672,7 @@ class HarnessAutomation:
         from src.executor import execute_queries
 
         # 容器、镜像与 .taichu.json 由交付目录决定；provider 在 .taichu.json 预定义。
-        async with await build_taichu_client() as client:
+        async with await build_taichu_client(platform=self.config.system.platform) as client:
             self.client = client
             await self._setup_workspaces()
 

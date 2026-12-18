@@ -49,8 +49,25 @@ logger = logging.getLogger("harness_automation")
 
 DEFAULT_PERSONA = "sys_celia_main"          # 0.2.0 内置默认分身
 _EVIDENCE_PROTOCOL = "eval-json/v1"
-_IS_WINDOWS = os.name == "nt"
-DEFAULT_TAICHU_HOME = Path(r"C:\Users\win11admin\taichu")  if _IS_WINDOWS else Path("/home/ma-user/taichu")
+
+
+def _default_home(platform: Any = None) -> Path:
+    if "harmony_pc_x86" in platform:
+        return Path("/data/local/tmp/taichu-pc/home/ma-user/taichu")
+    elif "windows" in platform:
+        return Path(r"C:\Users\win11admin\taichu")
+    else:
+        return Path("/home/ma-user/taichu")
+
+
+def _tools_json(platform: Any = None) -> Path:
+    if "harmony_pc_x86" in platform:
+        return Path("/data/local/tmp/taichu-pc/tools/tools.json")
+    elif "windows" in platform:
+        return Path(r"C:\tools\tools.json")
+    else:
+        return Path("/tools/tools.json")
+
 
 # 本地兜底强杀留给 taichu 自己走完 deadline 并落证据的余量。
 _TIMEOUT_GRACE_SECONDS = int(os.environ.get("TAICHU_TIMEOUT_GRACE", "60"))
@@ -100,7 +117,7 @@ def remove_tree(path: Path) -> None:
     POSIX 下直接删——root 不受文件权限限制，只要父目录可写即可。Windows 上
     带只读属性的文件会让 ``DeleteFile`` 对管理员也失败，先清只读位再删。
     """
-    if not _IS_WINDOWS:
+    if os.name != "nt":
         shutil.rmtree(path)
         return
 
@@ -125,6 +142,7 @@ class TaichuPaths:
     home: Path
     tools: Optional[Path] = None        # 仅 docker 启动壳挂载用
     cli: Optional[str] = None
+    platform: Any = None
 
     @classmethod
     def resolve(
@@ -132,14 +150,15 @@ class TaichuPaths:
         home: Optional[str] = None,
         tools: Optional[str] = None,
         cli: Optional[str] = None,
+        platform: Any = None,
     ) -> "TaichuPaths":
         home_path = Path(home or os.environ.get("TAICHU_HOME")
-                         or DEFAULT_TAICHU_HOME).expanduser().resolve()
+                         or _default_home(platform)).expanduser().resolve()
         explicit_tools = tools or os.environ.get("TAICHU_TOOLS")
         tools_path = Path(explicit_tools).expanduser().resolve() if explicit_tools else None
         if tools_path is not None and not tools_path.is_dir():
             raise TaichuHarnessError(f"TaiChu 工具包目录不存在: {tools_path}")
-        return cls(home_path, tools_path, cli or os.environ.get("TAICHU_CLI") or "taichu-cli")
+        return cls(home_path, tools_path, cli or os.environ.get("TAICHU_CLI") or "taichu-cli", platform)
 
     # -- 宿主侧路径 ---------------------------------------------------------
     @property
@@ -358,8 +377,8 @@ class TaichuWorkspaceManager(BaseWorkspaceManager):
     meta_data 下的 md 文件由 taichu 原生 bootstrap 生成，这里只补目录结构。
     """
 
-    def __init__(self, paths: Optional[TaichuPaths] = None):
-        self.paths = paths or TaichuPaths.resolve()
+    def __init__(self, paths: Optional[TaichuPaths] = None, platform: Any = None):
+        self.paths = paths or TaichuPaths.resolve(platform=platform)
         self.paths.ensure()
 
     def get_agent_workspace(self, agent_name: str) -> Path:
@@ -642,7 +661,7 @@ class TaichuClient:
                 f"找不到可执行的 taichu-cli: {cli}（用 TAICHU_CLI 指定绝对路径）"
             )
         self.paths = replace(self.paths, cli=resolved)
-        manifest_path = Path(r"C:\tools\tools.json" if _IS_WINDOWS else "/tools/tools.json")
+        manifest_path = _tools_json(self.paths.platform)
         image_reading = os.environ.get("IMAGE_READING", "off").strip().lower() == "on"
         if image_reading:
             try:
@@ -691,7 +710,7 @@ class TaichuClient:
 async def build_taichu_client(home=None, **kwargs) -> TaichuClient:
     # Windows 上 asyncio 默认 SelectorEventLoop 不支持子进程（RuntimeError），
     # 切到 ProactorEventLoop 才能 create_subprocess_exec。
-    if _IS_WINDOWS:
+    if os.name == "nt":
         try:
             asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
         except (AttributeError, NotImplementedError):
