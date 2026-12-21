@@ -601,7 +601,9 @@ class HarnessAutomation:
         from src.openclaw_local_client import build_openclaw_local_client, execute_openclaw_local
         from src.executor import execute_queries
 
-        async with await build_openclaw_local_client(self.workspace_manager) as client:
+        async with await build_openclaw_local_client(
+            self.workspace_manager, platform=self.config.system.platform
+        ) as client:
             self.client = client
             for agent_config in self.config.agents:
                 client.setup_agent(agent_config, self.agent_overrides.get(agent_config.name))

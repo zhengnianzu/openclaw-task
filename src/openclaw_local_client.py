@@ -3,8 +3,9 @@
 通过官方 ``openclaw agent --local --json`` 命令接入，复用 OpenClaw 原生
 Agent、模型配置和会话记录，并将结果适配为统一执行器使用的格式。
 
-2026.6.6 保持原有默认逻辑；仅在明确检测到 2026.10.6 时启用该版本新增的
-运行时路径、消息文件和 SQLite 轨迹读取逻辑。
+``system.platform`` 决定架构；``OpenclawPlatform`` 集中完成该架构的版本探测、
+Node/CLI 入口解析和版本协议选择。只有精确探测到 2026.10.6 时才启用该版本
+新增的 ``--message-file`` 和 SQLite 轨迹读取逻辑。
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import subprocess
 import tempfile
 import uuid
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -49,7 +51,7 @@ PROCESS_STOP_TIMEOUT_SECONDS = 3
 MAX_INLINE_MESSAGE_BYTES = 128_000          # 单参数内核上限 131072,留 3KB 余量
 MESSAGE_FILE_MAX_BYTES = 4 * 1024 * 1024    # --message-file 官方上限 4MiB
 
-# 各版本绑定的运行时(node 与 openclaw.mjs 所在目录)
+# 各版本绑定的 Linux 运行时(node 与 openclaw.mjs 所在目录)
 OC_RUNTIME = {
     # 2026.6.6 镜像默认的 24.14.1
     "default": {
@@ -87,16 +89,121 @@ def get_openclaw_version(
     return fallback
 
 
-# 只有精确等于 2026.10.6 才进入新版本差异逻辑，其余情况均走 2026.6.6。
-OC_TUI_VERSION = get_openclaw_version()
+class OpenclawLocalError(RuntimeError):
+    """OpenClaw 原生配置、CLI 或执行结果不可用。"""
+
+
+@dataclass(frozen=True)
+class OpenclawPlatform:
+    """集中维护单个平台的版本探测、命令解析和版本相关协议。"""
+
+    name: str
+    version: str
+    command: List[str]
+
+    @property
+    def supports_message_file(self) -> bool:
+        # 只有精确等于 2026.10.6 才启用新版本协议，其余保持 2026.6.6。
+        return self.version == "2026.10.6"
+
+    @property
+    def supports_sqlite_history(self) -> bool:
+        return self.supports_message_file
+
+    @classmethod
+    def resolve(cls, platform: Any = None) -> OpenclawPlatform:
+        """以 task.json 的 system.platform 为准，与 Taichu 的平台选择一致。"""
+        name = _select_platform(platform)
+        if name == "windows":
+            return cls._resolve_windows()
+        return cls._resolve_linux()
+
+    @classmethod
+    def _resolve_linux(cls) -> OpenclawPlatform:
+        version = get_openclaw_version()
+        runtime = OC_RUNTIME["2026.10.6"] if version == "2026.10.6" else OC_RUNTIME["default"]
+        node = os.environ.get("OPENCLAW_LOCAL_NODE") or runtime["node"]
+        root = os.environ.get("OPENCLAW_DIR") or runtime["dir"]
+        entry = Path(root).expanduser() / "openclaw.mjs"
+        if not entry.is_file():
+            executable = shutil.which("openclaw")
+            if executable:
+                entry = Path(executable).resolve()
+                if entry.name != "openclaw.mjs":
+                    entry = entry.parent / "node_modules" / "openclaw" / "openclaw.mjs"
+        if not entry.is_file():
+            raise OpenclawLocalError(
+                "未找到 OpenClaw 入口；请将官方 npm 安装加入 PATH，"
+                "或设置 OPENCLAW_DIR 指向包含 openclaw.mjs 的已构建目录"
+            )
+        command = [node, str(entry)]
+        logger.info("OpenClaw 平台: linux (版本: %s, command: %s)", version, command)
+        return cls("linux", version, command)
+
+    @classmethod
+    def _resolve_windows(cls) -> OpenclawPlatform:
+        """Windows 的 npm shim、Node 路径和版本探测集中在这一分支。"""
+        configured_dir = os.environ.get("OPENCLAW_DIR")
+        configured_node = os.environ.get("OPENCLAW_LOCAL_NODE")
+        entry: Optional[Path] = None
+        launcher: Optional[str] = None
+
+        if configured_dir:
+            entry = Path(configured_dir).expanduser() / "openclaw.mjs"
+            if not entry.is_file():
+                raise OpenclawLocalError(f"OPENCLAW_DIR 中未找到 openclaw.mjs: {entry}")
+        else:
+            # 优先 .cmd，避免选中 Windows npm 同时提供的无扩展名 POSIX shim。
+            executable = shutil.which("openclaw.cmd") or shutil.which("openclaw")
+            if executable:
+                candidate = Path(executable)
+                if candidate.suffix.lower() == ".mjs":
+                    entry = candidate
+                else:
+                    # 官方 npm shim 与 node_modules/openclaw 同级；找到真实
+                    # entry 后直接 node 执行，避免 cmd.exe 再解释消息参数。
+                    sibling = (
+                        candidate.parent / "node_modules" / "openclaw" / "openclaw.mjs"
+                    )
+                    if sibling.is_file():
+                        entry = sibling
+                    else:
+                        launcher = executable
+            else:
+                launcher = "openclaw"
+
+        if entry is not None:
+            node = (
+                configured_node
+                or shutil.which("node.exe")
+                or shutil.which("node")
+                or "node.exe"
+            )
+            command = [node, str(entry)]
+        else:
+            if configured_node:
+                logger.warning("Windows 使用 openclaw 命令时忽略 OPENCLAW_LOCAL_NODE")
+            # 只在无法推导真实 entry 时退回 shim；不带 /s，避免 cmd 剥离
+            # 含空格路径首尾引号。消息参数走该分支时仍受 cmd 元字符限制。
+            command = ["cmd.exe", "/d", "/c", launcher or "openclaw"]
+
+        version = get_openclaw_version(command)
+        logger.info("OpenClaw 平台: windows (版本: %s, command: %s)", version, command)
+        return cls("windows", version, command)
+
+
+def _select_platform(platform: Any = None) -> str:
+    """选择任务声明的平台；未声明时才按当前 Python 宿主推断。"""
+    platforms = [platform] if isinstance(platform, str) else (platform or [])
+    if "windows" in platforms:
+        return "windows"
+    if "linux" in platforms:
+        return "linux"
+    return "windows" if os.name == "nt" else "linux"
 
 
 _TERMINAL_STOP_REASONS = {"error", "timeout", "aborted", "cancelled"}
 _HISTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
-
-
-class OpenclawLocalError(RuntimeError):
-    """OpenClaw 原生配置、CLI 或执行结果不可用。"""
 
 
 # ============================================================================
@@ -145,47 +252,20 @@ class OpenclawLocalWorkspaceManager(BaseWorkspaceManager):
 class OpenclawLocalClient:
     """封装 OpenClaw ``agent --local --json`` 子进程调用。"""
 
-    def __init__(self, workspace_manager: OpenclawLocalWorkspaceManager) -> None:
-        self.command = self._resolve_command()
+    def __init__(
+        self,
+        workspace_manager: OpenclawLocalWorkspaceManager,
+        platform: Any = None,
+    ) -> None:
+        self.platform = OpenclawPlatform.resolve(platform)
+        self.version = self.platform.version
+        self.command = self.platform.command
         self.workspace_manager = workspace_manager
         self.evaluator_names: Set[str] = set()
         self._configs: Dict[str, AgentConfigItem] = {}
         self._models: Dict[str, Optional[str]] = {}
         self._agents: Dict[Tuple[str, str], OpenclawLocalAgent] = {}
         self._processes: Set[asyncio.subprocess.Process] = set()
-
-    def _resolve_command(self) -> List[str]:
-        """10.6 使用新增运行时；其他版本保持原 6.6 运行时。"""
-        if OC_TUI_VERSION == "2026.10.6":
-            runtime = OC_RUNTIME["2026.10.6"]
-        else:
-            runtime = OC_RUNTIME["default"]
-
-        node = os.environ.get("OPENCLAW_LOCAL_NODE") or runtime["node"]
-        root = os.environ.get("OPENCLAW_DIR") or runtime["dir"]
-
-        entry = Path(root).expanduser() / "openclaw.mjs"
-        if not entry.is_file():
-            # 绑定的目录不存在时,退回 PATH 反查
-            executable = shutil.which("openclaw")
-            if executable:
-                entry = Path(executable).resolve()
-                if entry.name != "openclaw.mjs":
-                    entry = entry.parent / "node_modules" / "openclaw" / "openclaw.mjs"
-
-        if not entry.is_file():
-            raise OpenclawLocalError(
-                "未找到 OpenClaw 入口；请将官方 npm 安装加入 PATH，"
-                "或设置 OPENCLAW_DIR 指向包含 openclaw.mjs 的已构建目录"
-            )
-
-        logger.info(
-            "OpenClaw 版本: %s (node: %s, entry: %s)",
-            OC_TUI_VERSION,
-            node,
-            entry,
-        )
-        return [node, str(entry)]
 
     async def __aenter__(self) -> OpenclawLocalClient:
         summaries = await self._run_json(["agents", "list", "--json"])
@@ -347,7 +427,7 @@ class OpenclawLocalAgent:
             raise KeyError("CLI 尚未返回原生会话 ID")
 
         path = directory / f"{self._native_session_id}.jsonl"
-        if OC_TUI_VERSION != "2026.10.6":
+        if not self._client.platform.supports_sqlite_history:
             # 默认保持 2026.6.6 原逻辑，不访问新版本的 SQLite。
             rows = [
                 json.loads(line)
@@ -410,7 +490,7 @@ class OpenclawLocalAgent:
             return previous
 
     # ------------------------------------------------------------------
-    # 命令构造:按全局 OC_TUI_VERSION 分支。
+    # 命令构造:按客户端所属平台的 OpenClaw 版本分支。
     # ------------------------------------------------------------------
 
     def _build_command(
@@ -418,7 +498,7 @@ class OpenclawLocalAgent:
         prompt: str,
         timeout: float,
     ) -> Tuple[List[str], Optional[str]]:
-        """按 OC_TUI_VERSION 拼装 ``agent --local`` 命令。
+        """按客户端版本拼装 ``agent --local`` 命令。
 
         返回 ``(argv, message_file)``;``message_file`` 非空时由调用方在
         执行结束后删除(见 ``_discard_message_file``)。
@@ -437,7 +517,7 @@ class OpenclawLocalAgent:
         ]
         message_file: Optional[str] = None
 
-        if OC_TUI_VERSION == "2026.10.6":
+        if self._client.platform.supports_message_file:
             # 2026.10.6 起支持 --message-file,消息落盘,不受 argv 长度限制(上限 4MiB)
             if len(raw) > MESSAGE_FILE_MAX_BYTES:
                 raise OpenclawLocalError(
@@ -456,7 +536,7 @@ class OpenclawLocalAgent:
             # 其余版本仅有 --message,消息内联进 argv,受单参数内核上限 131072 字节约束
             if len(raw) > MAX_INLINE_MESSAGE_BYTES:
                 raise OpenclawLocalError(
-                    f"OpenClaw {OC_TUI_VERSION} 仅支持 --message，消息过长无法安全放入命令行"
+                    f"OpenClaw {self._client.version} 仅支持 --message，消息过长无法安全放入命令行"
                     f"（{len(raw)} > {MAX_INLINE_MESSAGE_BYTES} 字节）；"
                     "升级到 2026.10.6 可用 --message-file 突破该限制"
                 )
@@ -570,10 +650,16 @@ class OpenclawLocalAgent:
 
 async def build_openclaw_local_client(
     workspace_manager: OpenclawLocalWorkspaceManager,
+    platform: Any = None,
 ) -> OpenclawLocalClient:
-    """创建 OpenClaw TUI 客户端。"""
-
-    return OpenclawLocalClient(workspace_manager)
+    """创建 OpenClaw TUI 客户端，并固定本次任务的平台与版本。"""
+    # Windows 的 asyncio 默认 SelectorEventLoop 不支持子进程，与 Taichu 一致。
+    if os.name == "nt":
+        try:
+            asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+        except (AttributeError, NotImplementedError):
+            pass
+    return OpenclawLocalClient(workspace_manager, platform=platform)
 
 
 async def execute_openclaw_local(
