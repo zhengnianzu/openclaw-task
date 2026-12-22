@@ -36,6 +36,28 @@ from src.workspace import BaseWorkspaceManager, copy_path
 logger = logging.getLogger("harness_automation")
 
 
+def _decode_process_output(raw: bytes) -> str:
+    """按 UTF-8 解码 CLI 输出，失败时回退到 Windows ANSI（GBK）。
+
+    Windows 沙箱里 openclaw CLI 的 stderr 可能是 CP936/GBK。原先直接
+    ``decode("utf-8", errors="replace")`` 会把中文全部变成 U+FFFD，evaluator
+    的失败原因因此不可读（日志里只剩 ``̫`` 这类残字）。这里先严格按 UTF-8
+    解码，失败再依次试 gb18030 / cp936 / cp1252，保留可读中文。
+    """
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    for encoding in ("gb18030", "cp936", "cp1252"):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 # ============================================================================
 # 常量
 # ============================================================================
@@ -343,7 +365,7 @@ class OpenclawLocalClient:
         finally:
             await self._stop(process)
             self._processes.discard(process)
-        diagnostic = _redact_error_text(stderr.decode("utf-8", errors="replace"))
+        diagnostic = _redact_error_text(_decode_process_output(stderr))
         if process.returncode:
             raise OpenclawLocalError(
                 diagnostic or f"OpenClaw 退出码: {process.returncode}"
@@ -351,7 +373,7 @@ class OpenclawLocalClient:
         if diagnostic:
             logger.debug("[openclaw-tui stderr] %s", diagnostic)
         try:
-            return json.loads(stdout)
+            return json.loads(_decode_process_output(stdout))
         except (ValueError, UnicodeDecodeError) as exc:
             raise OpenclawLocalError("OpenClaw CLI 未返回有效 JSON") from exc
 
