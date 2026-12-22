@@ -83,3 +83,7 @@
     command: npx
     args: ['-y', '@playwright/mcp@latest']
     toolCallTimeoutMs: 120000
+
+- id: tool-fs
+  name: '@deepseek-ai/dsh-tool-fs'
+  disabled: !!js process.env.DSH_HARNESS_TOOLS_ENABLED === '0'

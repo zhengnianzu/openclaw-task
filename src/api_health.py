@@ -47,7 +47,7 @@ def api_error_status(error, status_code: int | None = None) -> int | None:
             error, re.I,
         )
         status_code = int(match[1]) if match else 0
-    return status_code if status_code >= 400 else None
+    return status_code if status_code > 400 else None
 
 
 def _has_model_output(data, field: str) -> bool:
