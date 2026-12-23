@@ -17,7 +17,7 @@ claude-agent-sdk==0.2.144
 openai-codex==0.147.0
 
 # deepseek harness
-deepseek-harness-sdk==0.1.1rc1
+deepseek-harness-sdk==0.3.0rc2
 
 zstandard
 

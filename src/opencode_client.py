@@ -22,7 +22,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import signal
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +40,24 @@ _ERROR_TEXT_LIMIT = 4000
 
 class OpenCodeHarnessError(RuntimeError):
     """OpenCode CLI 调用失败。"""
+
+
+@dataclass(frozen=True)
+class OpenCodePlatform:
+    """显式维护各平台的 OpenCode CLI 启动命令。"""
+
+    name: str
+    command: List[str]
+
+    @classmethod
+    def resolve(cls, platform: Any = None) -> "OpenCodePlatform":
+        name = platform[0]
+        if name == "windows":
+            return cls(name, [
+                "cmd.exe", "/d", "/c",
+                r"C:\ProgramData\OmniEnv\bin\opencode.cmd",
+            ])
+        return cls(name, ["/usr/local/bin/opencode"])
 
 
 @dataclass
@@ -261,7 +278,7 @@ class OpenCodeAgent:
 
     def _build_command(self) -> List[str]:
         command = [
-            self._client.command,
+            *self._client.command,
             "run",
             "--format",
             "json",
@@ -282,11 +299,22 @@ class OpenCodeAgent:
     ) -> None:
         if process.returncode is not None:
             return
-        # Linux: kill 整个进程组 (start_new_session=True 创建的)
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        if self._client.platform.name == "windows":
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/F", "/T", "/PID", str(process.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await killer.wait()
+            except OSError:
+                pass
+        else:
+            # Linux: kill 整个进程组 (start_new_session=True 创建的)
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         if process.returncode is None:
             try:
                 process.kill()
@@ -323,6 +351,8 @@ class OpenCodeAgent:
         # 显式设置 HOME 指向 workspace 父级，确保 opencode CLI 的内部存储路径
         env = dict(os.environ)
         env["HOME"] = str(self._workspace.parent)
+        if self._client.platform.name == "windows":
+            env["USERPROFILE"] = str(self._workspace.parent)
 
         # start_new_session=True: 创建独立进程组,便于用 os.killpg 清理子进程树
         try:
@@ -333,7 +363,7 @@ class OpenCodeAgent:
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(self._workspace),
                 env=env,
-                start_new_session=True,
+                start_new_session=self._client.platform.name != "windows",
             )
         except Exception as exc:
             return ExecutionResult(
@@ -415,10 +445,15 @@ class OpenCodeClient:
 
     def __init__(
         self,
-        command: str = "opencode",
+        command: Optional[Any] = None,
         agent_overrides: Optional[Dict[str, AgentModelConfig]] = None,
+        platform: Any = None,
     ):
-        self.command = command
+        self.platform = OpenCodePlatform.resolve(platform)
+        self.command = (
+            [command] if isinstance(command, str)
+            else list(command or self.platform.command)
+        )
         self._agent_overrides: Dict[str, AgentModelConfig] = agent_overrides or {}
         self._agents: Dict[tuple, OpenCodeAgent] = {}
         self.workspace_manager: Optional[OpenCodeWorkspaceManager] = None
@@ -454,9 +489,12 @@ class OpenCodeClient:
         return self._agents[key]
 
 
-async def build_opencode_client(command: str = "opencode") -> OpenCodeClient:
-    """镜像预装配置env：定位 opencode 二进制后构造客户端。"""
-    return OpenCodeClient(command)
+async def build_opencode_client(
+    command: Optional[Any] = None,
+    platform: Any = None,
+) -> OpenCodeClient:
+    """按平台定位 OpenCode CLI 后构造客户端。"""
+    return OpenCodeClient(command=command, platform=platform)
 
 
 class OpenCodeWorkspaceManager(BaseWorkspaceManager):

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,27 @@ _PI_SESSION_DIR = Path("~/.pi/agent/sessions").expanduser()
 
 class PiHarnessError(RuntimeError):
     """Pi CLI、RPC 协议或返回结果不可用。"""
+
+
+@dataclass(frozen=True)
+class PiPlatform:
+    """显式维护各平台的 Pi CLI 启动命令。"""
+
+    name: str
+    command: List[str]
+
+    @classmethod
+    def resolve(cls, platform: Any = None) -> "PiPlatform":
+        name = (
+            platform[0] if platform
+            else ("windows" if os.name == "nt" else "linux")
+        )
+        if name == "windows":
+            return cls(name, [
+                "cmd.exe", "/d", "/c",
+                r"C:\ProgramData\OmniEnv\bin\pi.cmd",
+            ])
+        return cls(name, ["/usr/local/bin/pi"])
 
 
 @dataclass
@@ -161,7 +183,7 @@ class PiAgent:
         # 通过 --session-dir 把每次运行的会话历史落盘到统一目录,便于事后审计;
         # pi 会自动生成 session UUID 并在该目录下建 <uuid>/session.jsonl。
         command = [
-            self._client.pi_command,
+            *self._client.pi_command,
             "--mode",
             "rpc",
             "--session-dir",
@@ -420,10 +442,22 @@ class PiAgent:
             if process.stdin is not None:
                 process.stdin.close()
             if process.returncode is None:
-                try:
-                    process.terminate()
-                except ProcessLookupError:
-                    pass
+                if self._client.platform.name == "windows":
+                    # cmd.exe 只是 .cmd 外壳，必须连同 node 子进程一起结束。
+                    try:
+                        killer = await asyncio.create_subprocess_exec(
+                            "taskkill", "/F", "/T", "/PID", str(process.pid),
+                            stdout=asyncio.subprocess.DEVNULL,
+                            stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        await killer.wait()
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        process.terminate()
+                    except ProcessLookupError:
+                        pass
                 try:
                     await asyncio.wait_for(process.wait(), timeout=3.0)
                 except asyncio.TimeoutError:
@@ -441,10 +475,18 @@ class PiAgent:
 class PiClient:
     """管理多个按 Agent/session 隔离的 Pi RPC 子进程。"""
 
-    def __init__(self, pi_command: str = "pi"):
+    def __init__(
+        self,
+        pi_command: Optional[Any] = None,
+        platform: Any = None,
+    ):
         """记录 Pi 命令，并初始化 Agent 默认参数与会话缓存。"""
 
-        self.pi_command = pi_command
+        self.platform = PiPlatform.resolve(platform)
+        self.pi_command = (
+            [pi_command] if isinstance(pi_command, str)
+            else list(pi_command or self.platform.command)
+        )
         self._agents: Dict[tuple[str, str], PiAgent] = {}
         self._agent_defaults: Dict[str, _AgentDefaults] = {}
         self.workspace_manager: Optional[PiWorkspaceManager] = None
@@ -502,9 +544,12 @@ class PiClient:
         return self._agents[key]
 
 
-async def build_pi_client(pi_command: str = "pi") -> PiClient:
-    """镜像预装配置env：使用部署阶段已经预装并配置好的 Pi CLI。"""
-    return PiClient(pi_command)
+async def build_pi_client(
+    pi_command: Optional[Any] = None,
+    platform: Any = None,
+) -> PiClient:
+    """按平台定位 Pi CLI 后构造客户端。"""
+    return PiClient(pi_command=pi_command, platform=platform)
 
 
 class PiWorkspaceManager(BaseWorkspaceManager):

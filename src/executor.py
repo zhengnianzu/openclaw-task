@@ -234,6 +234,7 @@ async def execute_queries(
         current_query = query_text
         last_result = None
         success = False
+        failure_reason: Optional[str] = None
         retry = 0
 
         # 能力1:逐轮累积带证据的轨迹
@@ -264,15 +265,15 @@ async def execute_queries(
                 if not agent_reply:
                     logger.debug(result)
             except Exception as e:
-                import traceback
-                logger.error("Agent 执行失败: %s", e)
-                logger.debug(traceback.format_exc())
+                failure_reason = f"【Task_Failed】 Agent 执行失败: {e}"
+                trajectory.outcome = "failed"
                 break
 
             if not agent_reply:
                 retry += 1
                 if retry >= 3:
-                    logger.error("连续3次未收到回复,任务失败")
+                    failure_reason = "【Task_Failed】 连续3次未收到回复"
+                    trajectory.outcome = "failed"
                     break
                 current_query = "[No reply received. Please run it again.]"
                 continue
@@ -287,6 +288,8 @@ async def execute_queries(
                     client, query, turn, current_query, result, evidence_incomplete,
                     trajectory, evaluator, agent=agent, before_history=before_history,
                 )
+                logger.info("任务完成(Turn %d)", turn)
+                trajectory.outcome = "done"
                 success = True
                 break
             # 后台监测: 扫描本轮增量消息，从 sessions_spawn 里提取 childSessionKey
@@ -344,7 +347,7 @@ async def execute_queries(
             # simulator 层已保证重试仍空时返回【Task_Failed】,此处为纵深防御:
             # 任何来源的空回复都判失败(simulator 未正常产出=故障),不下发、保留轨迹落盘。
             if not (user_reply or "").strip():
-                logger.error("simulator 回复为空(Turn %d);判为失败,不下发空消息", turn)
+                failure_reason = "【Task_Failed】 simulator 回复为空"
                 trajectory.outcome = "failed"
                 break
 
@@ -355,7 +358,7 @@ async def execute_queries(
                 success = True
                 break
             elif "【Task_Failed】" in user_reply or "【Task\n_Failed】" in user_reply or "【Task_\nFailed】" in user_reply:
-                logger.error("任务失败(Turn %d):%s", turn, user_reply)
+                failure_reason = "【Task_Failed】"
                 trajectory.outcome = "failed"
                 break
 
@@ -364,11 +367,14 @@ async def execute_queries(
             if query_simulator is not None:
                 if max_turn > 1:
                     trajectory.outcome = "max_turn"
-                    logger.warning("达到最大轮次 %d,任务未完成", max_turn)
+                    failure_reason = f"达到最大轮次 {max_turn},任务未完成"
                 elif max_turn == 1 and (getattr(last_result, "content", "") or "").strip():
                     logger.info("单轮配置(user_max_turn=%d),本轮交付即最终结果", max_turn)
                     trajectory.outcome = "done"
                     success = True
+            else:
+                failure_reason = "【Task_Failed】 单轮未收到有效回复"
+                trajectory.outcome = "failed"
 
         # 文件隔离收尾:任务结束后把 oracle/rubrics 原始字节写回(best-effort,纯调试便利)。
         if evaluator is not None:
@@ -387,8 +393,9 @@ async def execute_queries(
                 logger.warning("轨迹落盘失败: %s", e)
 
         if not success:
-            logger.error("任务 %d 失败,终止后续 %d 个任务", idx, len(queries) - idx)
-            raise RuntimeError(f"任务 {idx} 执行失败，终止后续 {len(queries) - idx} 个任务")
+            reason = failure_reason or "【Task_Failed】 任务未完成"
+            logger.error("任务失败: %s", reason)
+            raise SystemExit(1)
 
     return results
 
