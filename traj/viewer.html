@@ -79,6 +79,10 @@ footer{padding:9px 10px;border-top:1px solid var(--edge);justify-content:space-b
 .controls button,#formats button,.tabs button,footer button,#dismiss{padding:4px 9px;border-radius:7px;font-size:11px;color:var(--dim);border-color:var(--edge)}
 #formats button.on,.tabs button.on{background:var(--mint);color:#065d46;border-color:#bbddcf}
 #formats select{padding:3px 5px;font-size:11px;flex:1;max-width:250px}
+#fileHint{position:fixed;z-index:10;pointer-events:none;width:max-content;max-width:min(350px,calc(100vw - 20px));padding:11px 14px;border-radius:10px;background:#18352d;color:#fff;box-shadow:0 5px 18px #13292130}
+#fileHint .path{color:#a3e7ce;overflow-wrap:anywhere}
+#fileHint dl{grid-template-columns:auto 1fr;margin-top:7px;gap:4px 14px}
+#fileHint dt{color:#bcd1c9}
 .controls input{margin-left:auto;flex:1;max-width:200px;border-radius:7px;padding:4px 8px;font-size:11px}
 #notice{margin-top:7px;color:#865312;font-size:11px;max-height:56px;overflow:auto;white-space:pre-wrap}
 #body{padding:12px;flex:1;background:#fbfbf8}
@@ -256,6 +260,7 @@ dd{font-weight:600;white-space:pre-wrap}
   </aside>
 </main>
 <div id="mask" hidden>松开鼠标，导入轨迹文件</div>
+<div id="fileHint" role="tooltip" hidden></div>
 <div id="toast" role="status" hidden></div>
 <script>
 'use strict';
@@ -268,6 +273,14 @@ const names = ['trace_actf.json','trace_sft.json','sft.jsonl','trace.jsonl'];
 const roles = new Map(Object.entries({system:'系统提示词',user:'用户',assistant:'助手',tool:'工具结果',toolResult:'工具结果',developer:'开发者'}));
 const catalog = [];
 const labels = ['ACTF','SFT','训练样本集','原始事件'];
+const fileHelp = new Map([
+  ['trace.jsonl', ['发生了什么','追溯、调试']],
+  ['trace_actf.json', ['怎么完成的','可视化、轨迹分析']],
+  ['trace_sft.json', ['模型应该怎么回答','单样本训练与检查']],
+  ['sft.jsonl', ['有哪些可用训练样本','批量训练']],
+  ['info.json', ['这份样本的基本信息','样本管理']],
+  ['traj_stats_result.json', ['任务执行质量如何','Hive 质量统计']]
+]);
 const number = n => Number.isFinite(n) ? n.toLocaleString('zh-CN') : '—';
 const str = v => typeof v === 'string' ? v : '';
 const duration = n => Number.isFinite(n) ? n.toFixed(2) + ' s' : '';
@@ -282,6 +295,30 @@ function el(tag, cls, ...children) {
   node.append(...children);
   return node;
 }
+// 标签和详情栏共用一个提示框，放到滚动区域外，避免被面板边缘裁掉。
+const hint = $('fileHint');
+const hideHint = () => hint.hidden = true;
+function fileHint(node,path) {
+  const help = fileHelp.get(path.split('/').at(-1).toLowerCase());
+  if (!help) { node.title = path; return; }
+  const [focus,use] = help;
+  node.setAttribute('aria-description',[path,focus,use].join('，'));
+  node.onmouseenter = node.onfocus = () => {
+    hint.replaceChildren(el('div','path',path),el('dl','',
+      el('dt','','核心关注点'),el('dd','',focus),el('dt','','主要用途'),el('dd','',use)));
+    hint.hidden = false;
+    const r = node.getBoundingClientRect();
+    const left = r.left + (r.width - hint.offsetWidth) / 2;
+    const above = r.top - hint.offsetHeight - 8;
+    hint.style.left = Math.max(10,Math.min(left,innerWidth - hint.offsetWidth - 10)) + 'px';
+    hint.style.top = (above >= 10 ? above : r.bottom + 8) + 'px';
+  };
+  node.onmouseleave = node.onblur = hideHint;
+  node.addEventListener('click',hideHint);
+}
+document.addEventListener('wheel',hideHint,{passive:true});
+window.addEventListener('resize',hideHint);
+document.addEventListener('keydown',e => { if (e.key === 'Escape') hideHint(); });
 function toast(text) {
   $('toast').textContent = text;
   $('toast').hidden = false;
@@ -543,6 +580,7 @@ function navigate(prefer = current) {
 }
 
 async function openFile(record,item) {
+  hideHint();
   const stamp = ++version;
   current = record;
   source = item;
@@ -632,7 +670,7 @@ function showData(data) {
   for (const b of $('formats').querySelectorAll('button')) b.remove();
   for (const f of r.files) {
     const b = el('button',source === f ? 'on' : '',labels[f.format] || f.file.name);
-    b.title = f.path;
+    fileHint(b,f.path);
     b.onclick = () => openFile(r,f);
     $('formats').insertBefore(b,$('samples'));
   }
@@ -837,11 +875,16 @@ function inspector() {
   for (const f of r.files) {
     const size = f.file.size;
     const b = el('button','file'+(source === f ? ' on':''),f.file.name,el('small','',size < 1024 ? size+' B' : (size/1024).toFixed(1)+' KB'));
+    fileHint(b,f.path);
     b.onclick = () => openFile(r,f);
     side.append(b);
   }
-  if (Object.keys(r.hive).length) side.append(fold('Hive 轨迹统计',el('pre','',pretty(r.hive))));
-  if (Object.keys(info).length) side.append(fold('Roller 运行信息',el('pre','',pretty(info))));
+  for (const [title,path,data] of [['Hive 轨迹统计','traj_stats_result.json',r.hive],['Roller 运行信息','info.json',info]]) {
+    if (!Object.keys(data).length) continue;
+    const section = fold(title,el('pre','',pretty(data)));
+    fileHint(section.firstElementChild,path);
+    side.append(section);
+  }
 }
 async function readEntry(entry) {
   if (entry.isFile) {
