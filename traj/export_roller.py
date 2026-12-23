@@ -1,0 +1,622 @@
+"""任务统计完成后，直接从沙箱主会话和 logs_proxy 生成 Roller 产物。
+
+支持 OpenClaw、OpenClaw TUI、Hermes、Claude Code、Codex、Pi、DSH 和 TaiChu。
+原生 JSONL 直接复制，SQLite 按序还原，Hermes 和 DSH 转为事件流。
+仅在校验通过时写普通 SFT，汇总文件 sft.jsonl 可以为空。
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sqlite3
+import sys
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import zstandard
+
+from .claude_code import combine_session_files, convert_claude_code_trace, extract_anthropic_wire_context
+from .codex import convert_codex_trace, tool_snapshot
+from .deepseek import deepseek_events_to_actf
+from .hermes import hermes_events_to_actf
+from .openclaw import extract_wire_tools, openclaw_events_to_actf, tool_result
+from .pi import convert_pi_session_trace, read_pi_session, verify_pi_session_sft
+from .sft import SFTConversionError, actf_to_sft
+from .storage import atomic_write_json, read_jsonl, safe_component, write_jsonl
+
+
+_RAW_SCHEMAS = {
+    "openclaw": "openclaw-session-jsonl", "hermes": "roller.hermes-events/v1",
+    "claude-code": "claude-code-session-jsonl", "codex": "codex-session-jsonl",
+    "pi": "pi-session-jsonl", "dsh": "roller.deepseek-events/v1",
+}
+
+
+def _proxy_rows(task: Path, response_ids: set[str] | None = None):
+    """流式读取代理记录。OpenClaw、Claude 只接受本会话的响应 ID。"""
+    # None 表示由调用方按协议匹配。空集合表示该会话没有可匹配的响应，不能放宽为全量。
+    if response_ids is not None and not response_ids:
+        return
+    for path in sorted((task / "logs_proxy/traj/data").glob("*.jsonl")):
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict) or not isinstance(row.get("req"), dict):
+                    continue
+                res = row.get("res") or {}
+                if not res or res.get("status_code") not in (None, 200):
+                    continue
+                if response_ids is None:
+                    yield row
+                    continue
+                # 流式与非流式协议的响应 ID 可能在外层，也可能位于某个事件的子对象中。
+                for part in res.get("chunks") or [res.get("json")]:
+                    if not isinstance(part, dict):
+                        continue
+                    if any(isinstance(x, dict) and x.get("id") in response_ids
+                           for x in (part, part.get("message"), part.get("response"), part.get("item"))):
+                        yield row
+                        break
+
+
+def _open_db(path: Path):
+    # 有 WAL 时要读到尚未合并的最新记录；没有时避免只读查询额外创建 -wal 和 -shm 文件。
+    flags = "?mode=ro" if Path(f"{path}-wal").exists() else "?mode=ro&immutable=1"
+    return closing(sqlite3.connect(path.as_uri() + flags, uri=True))
+
+
+def _openclaw(task: Path, path: Path, sid: str, tmp: Path):
+    """主会话提供消息和用量，运行事件提供系统提示词，代理记录补齐实际发送的工具定义。"""
+    events = []
+    if path.suffix == ".sqlite":
+        # 新版 TUI 会将同一个会话的事件分存为明文和 Zstd 压缩块，必须按 seq 合并。
+        with _open_db(path) as db:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(transcript_events)")}
+            blob = "event_zstd" if "event_zstd" in columns else "NULL"
+            zstd = zstandard.ZstdDecompressor()
+            rows = [json.loads(text or zstd.decompress(data)) for text, data in db.execute(
+                f"SELECT event_json, {blob} FROM transcript_events WHERE session_id=? ORDER BY seq", (sid,))]
+            if db.execute("PRAGMA table_info(trajectory_runtime_events)").fetchone():
+                events = [json.loads(r[0]) for r in db.execute(
+                    "SELECT event_json FROM trajectory_runtime_events WHERE session_id=? "
+                    "AND event_json IS NOT NULL ORDER BY seq", (sid,))]
+    else:
+        rows = read_jsonl(path)
+        sidecar = path.with_suffix(".trajectory.jsonl")
+        if sidecar.is_file():
+            events = read_jsonl(sidecar)
+    replies = [r["message"] for r in rows if r.get("type") == "message"
+               and r["message"].get("role") == "assistant"]
+    contexts = [e["data"] for e in events if e["type"] == "context.compiled"]
+    prompts = [c["systemPrompt"] for c in contexts if isinstance(c.get("systemPrompt"), str) and c["systemPrompt"]]
+    ids = {m["responseId"] for m in replies if m.get("responseId")}
+    # 只暂存当前会话命中的代理请求，供工具定义、系统提示词和图片匹配复用。
+    wire = tmp / "wire.jsonl"
+    write_jsonl(wire, ({"body": r["req"]} for r in _proxy_rows(task, ids)))
+    tools = extract_wire_tools(wire)
+    with wire.open(encoding="utf-8") as stream:
+        bodies = (json.loads(line)["body"] for line in stream)
+        prompt, schemas = extract_anthropic_wire_context(bodies) or ("", None)
+    # Anthropic 的工具参数使用 input_schema，需转换为 Roller 的 function.parameters。
+    if schemas and any("input_schema" in t for t in tools or []):
+        tools = schemas
+    if not prompts:
+        # TUI 可能只保存了截断标记。此时只用实际发送的系统消息。
+        with wire.open("rb") as stream:
+            system = prompt or next((m["content"] for line in stream
+                                     for m in json.loads(line)["body"].get("messages", [])
+                                     if m.get("role") == "system" and isinstance(m.get("content"), str)), "")
+        if system:
+            prompts.append(system)
+    if not tools and contexts and contexts[0].get("tools"):
+        tools = [{"type": "function", "function": t} for t in contexts[0]["tools"]]
+    if path.suffix == ".sqlite":
+        path = tmp / "trace.jsonl"
+        write_jsonl(path, rows)
+    actf = openclaw_events_to_actf(rows, system_prompts=prompts, tools=tools, wire_trace=wire)
+    reason = None
+    if any(r.get("type") == "compaction" for r in rows) or any(
+        e["type"] == "model.completed" and e["data"].get("compactionCount") for e in events
+    ):
+        reason = "上下文已压缩"
+    elif replies and replies[-1].get("stopReason") in {"error", "aborted", "length"}:
+        reason = "会话异常终止"
+    elif any(":subagent:" in e.get("sessionKey", "") for e in events):
+        reason = "子 Agent 会话"
+    elif not prompts:
+        reason = "缺少可核对的系统提示词"
+    model = next((m["model"] for m in replies if m.get("model")), "unknown")
+    return actf, model, reason, path
+
+
+def _hermes_calls(task: Path, session: dict):
+    """按工具调用 ID 或唯一的回复正文关联。只还原能与会话互证的 Chat 响应。"""
+    # 每个键只允许匹配一次。重复键记为 None，避免把重试或另一轮的响应套到当前消息上。
+    calls = {}
+    for row in _proxy_rows(task):
+        req, res = row["req"], row["res"]
+        if req.get("model") != session.get("model") or not req.get("messages"):
+            continue
+        if row["path"].endswith("/messages"):
+            # Anthropic 的原始响应不是 Hermes SDK 返回的 Chat 对象，只回填可核对的用量。
+            parts = res.get("chunks") or []
+            ids = tuple(c["content_block"]["id"] for c in parts
+                        if (c.get("content_block") or {}).get("type") == "tool_use")
+            usage = next((c["usage"] for c in parts if c.get("type") == "message_delta" and c.get("usage")), {})
+            if ids and "input_tokens" in usage and "output_tokens" in usage:
+                cached = usage.get("cache_read_input_tokens", 0)
+                tokens = {"prompt_tokens": usage["input_tokens"] + cached + usage.get("cache_creation_input_tokens", 0),
+                          "completion_tokens": usage["output_tokens"]}
+                if "cache_read_input_tokens" in usage:
+                    tokens["prompt_tokens_details"] = {"cached_tokens": cached}
+                calls[ids] = None if ids in calls else (None, None, tokens)
+            continue
+        if not row["path"].endswith("/completions"):
+            continue
+        response = res.get("json") or {}
+        if res.get("chunks"):
+            # SSE 的工具参数和思考文本可能跨多个 delta，不能取最后一个块。
+            msg, tools, finish = {}, {}, None
+            for part in res["chunks"]:
+                for field in ("id", "model", "created", "system_fingerprint", "usage"):
+                    if field in part and (field != "usage" or part[field]):
+                        response[field] = part[field]
+                if part.get("object") == "chat.completion.chunk":
+                    response["object"] = "chat.completion"
+                for choice in part.get("choices") or []:
+                    if choice.get("index") != 0:
+                        continue
+                    finish = choice.get("finish_reason") or finish
+                    delta = choice.get("delta") or {}
+                    if delta.get("role"):
+                        msg["role"] = delta["role"]
+                    for field in ("content", "reasoning_content", "reasoning"):
+                        if delta.get(field) is not None:
+                            msg[field] = msg.get(field, "") + delta[field]
+                    # 同一轮可并行调用多个工具，按 index 合并各自的名称和参数片段。
+                    for call in delta.get("tool_calls") or []:
+                        tool = tools.setdefault(call["index"], {"function": {}})
+                        tool.update({k: call[k] for k in ("id", "type") if call.get(k)})
+                        for k, v in (call.get("function") or {}).items():
+                            if v:
+                                tool["function"][k] = tool["function"].get(k, "") + v
+            if not finish:
+                continue
+            if tools:
+                msg["tool_calls"] = [tools[i] for i in sorted(tools)]
+            response["choices"] = [{"index": 0, "message": msg, "finish_reason": finish}]
+        if len(response.get("choices") or []) != 1:
+            continue
+        msg = response["choices"][0]["message"]
+        key = tuple(t["id"] for t in msg.get("tool_calls") or []) or msg.get("content")
+        if not key or not isinstance(key, (str, tuple)):
+            continue
+        # 纯文本回复没有调用 ID，额外核对系统提示词，排除同模型的其他会话。
+        if isinstance(key, str) and not any(
+            m.get("role") == "system" and m.get("content") == session.get("system_prompt")
+            for m in req["messages"]
+        ):
+            continue
+        calls[key] = None if key in calls else (row.get("ts"), req, response)
+    return calls
+
+
+def _hermes(task: Path, path: Path):
+    """以会话文件为准排列消息，仅用 SQLite 补时间、用已匹配的代理记录还原调用。"""
+    session = json.loads(path.read_bytes())
+    sid = session["session_id"]
+    profile = path.parents[1]
+    reason = None
+    log = profile / "logs/agent.log"
+    if log.is_file():
+        with log.open(encoding="utf-8", errors="replace") as stream:
+            if any(f"[{sid}]" in line and "context compression started" in line.lower() for line in stream):
+                reason = "上下文已压缩"
+
+    # 数据库可能还含有已压缩的历史。只使用能唯一定位到原消息的落盘时间。
+    times = {}
+    zone = None
+    db_path = profile / "state.db"
+    if db_path.is_file():
+        with _open_db(db_path) as db:
+            # 代理 ts 是沙箱本地时间。只在同一会话的本地起点与 Unix 时间可互证时换算。
+            session_columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
+            if session.get("session_start") and {"id", "started_at"} <= session_columns:
+                start = db.execute("SELECT started_at FROM sessions WHERE id=?", (sid,)).fetchone()
+                local = datetime.fromisoformat(session["session_start"])
+                if start and start[0] and local.tzinfo is None:
+                    delta = local.replace(tzinfo=timezone.utc).timestamp() - start[0]
+                    # 按 15 分钟取整。起点误差达到 1 分钟或偏移超过 14 小时就不推断时区。
+                    offset = round(delta / 900) * 900
+                    if abs(delta - offset) < 60 and abs(offset) <= 14 * 3600:
+                        zone = timezone(timedelta(seconds=offset))
+            columns = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+            if {"session_id", "role", "content", "tool_call_id", "tool_calls", "timestamp"} <= columns:
+                for role, text, tid, tools, ts in db.execute(
+                    "SELECT role,content,tool_call_id,tool_calls,timestamp FROM messages WHERE session_id=?", (sid,)
+                ):
+                    key = role, tid or tuple(t["id"] for t in json.loads(tools or "[]") or []) or text
+                    times[key] = None if key in times else ts
+
+    events = []
+    calls = _hermes_calls(task, session)
+    for m in session["messages"]:
+        msg = {k: v for k, v in m.items() if not k.startswith("_")}
+        role = msg["role"]
+        if role == "tool" and msg.get("tool_name") == msg.get("name"):
+            msg.pop("tool_name", None)
+        key = msg.get("tool_call_id") or tuple(t["id"] for t in msg.get("tool_calls") or []) or msg.get("content")
+        # 多模态内容可能是列表，不能用作关联键，仍保留原始消息。
+        can_match = isinstance(key, (tuple, str))
+        event = {"type": "message", "message": msg}
+        ts = times.get((role, key)) if can_match else None
+        if ts:
+            event["timestamp"] = datetime.fromtimestamp(ts, timezone.utc).isoformat()
+        if role == "assistant":
+            call = calls.pop(key, None) if can_match else None
+            if "finish_reason" in msg:
+                event["finish_reason"] = msg.pop("finish_reason")
+            # Anthropic 分支只返回用量，不能用它拼出 Chat 请求和响应。
+            if call and call[1] is None:
+                event["usage"] = call[2]
+            elif call:
+                stamp, req, response = call
+                choice = response["choices"][0]
+                if "content" in msg:
+                    choice["message"].setdefault("content", msg["content"])
+                request = {k: req[k] for k in ("messages", "tools", "model", "reasoning_effort", "enable_thinking")
+                           if k in req}
+                if zone and re.fullmatch(r"\d{17}", str(stamp)):
+                    sent = datetime.strptime(str(stamp), "%Y%m%d%H%M%S%f").replace(tzinfo=zone)
+                    # 只保留回复落盘前 15 分钟内的请求时间，避免时区误判造成时间倒序。
+                    if ts and 0 <= ts - sent.timestamp() < 900:
+                        request["timestamp"] = sent.astimezone(timezone.utc).isoformat()
+                events.append({"type": "request", **request})
+                result = {"type": "response", "response": response}
+                if response.get("created"):
+                    result["timestamp"] = datetime.fromtimestamp(response["created"], timezone.utc).isoformat()
+                events.append(result)
+                event.update(message=choice["message"], finish_reason=choice.get("finish_reason"))
+                if response.get("usage"):
+                    event["usage"] = response["usage"]
+        events.append(event)
+    if not any(e["type"] == "request" for e in events):
+        # 旧会话只有会话级上下文，不能据此合成逐次响应和用量。
+        context = [{"role": "system", "content": session["system_prompt"]}] if session.get("system_prompt") else []
+        events.insert(0, {"type": "request", "model": session.get("model"), "tools": session.get("tools") or [],
+                          "messages": context})
+    return hermes_events_to_actf(events), session.get("model") or "unknown", reason, events
+
+
+def _dsh(task: Path, path: Path):
+    """将 SDK 保存的 DeepSeek 事件还原为 Roller 的请求和 session.event 通知。"""
+    events = []
+    model = "unknown"
+    reason = None
+    request_at = None
+    requests = {}
+    for row in _proxy_rows(task):
+        res = row["res"]
+        parts = res.get("chunks") or [res.get("json")]
+        # 同一响应的多个分块可重复携带 ID。只有跨请求重复的 ID 才算歧义。
+        ids = {(part.get("message") or part).get("id") for part in parts if isinstance(part, dict)}
+        for rid in ids - {None, ""}:
+            requests[rid] = None if rid in requests else row["req"]
+    opener = zstandard.open if path.suffix == ".zstd" else open
+    with opener(path, "rt", encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            kind = event["type"]
+            if kind == "session" and event.get("id"):
+                events.append({"type": "metadata", "schema": "roller.deepseek-events/v1", "session_id": event["id"]})
+            elif kind == "request/header":
+                model = event["data"]["header"]["config"]["model"]
+                if events and events[0]["type"] == "metadata":
+                    events[0]["model"] = model
+            elif "data" in event:
+                if kind == "step/start":
+                    request_at = None
+                # 最终消息才携带响应 ID。先记住首个响应块的位置，无分块时用最终消息的位置。
+                if request_at is None and kind in {
+                    "assistant/chunk", "reasoning-chunks", "text-chunks", "tool-call-chunks", "assistant/message",
+                }:
+                    request_at = len(events)
+                if kind == "assistant/message":
+                    # request/header 只是会话级定义。用 SDK 保存的响应 ID 逐轮取真实请求。
+                    source = event["data"]["message"].get("source") or {}
+                    rid = (source.get("replayState") or {}).get("response", {}).get("responseId")
+                    req = requests.pop(rid, None)
+                    if not req or req.get("model") != model or not req.get("messages"):
+                        raise ValueError("DSH 缺少唯一匹配的代理请求")
+                    # Roller 的 DeepSeek 转换器从 messages 和 function 读取系统提示词与工具。
+                    # 仅转换 Anthropic 请求中实际存在的字段，保留原有的 Chat 工具定义。
+                    body = dict(req)
+                    system = body.pop("system", None)
+                    if system:
+                        if isinstance(system, list):
+                            system = "\n".join(block["text"] for block in system)
+                        body["messages"] = [{"role": "system", "content": system}, *req["messages"]]
+                    if "tools" in body:
+                        body["tools"] = []
+                        for tool in req["tools"]:
+                            if "input_schema" in tool:
+                                function = {"name": tool["name"], "parameters": tool["input_schema"]}
+                                if "description" in tool:
+                                    function["description"] = tool["description"]
+                                tool = {"type": "function", "function": function}
+                            body["tools"].append(tool)
+                    request = {"type": "request", "turn": event["data"]["turn"], "body": body}
+                    events.insert(request_at, request)
+                    request_at = None
+                if kind.startswith("compaction/"):
+                    reason = "上下文已压缩"
+                op = event.get("surfaceOp")
+                if isinstance(op, dict):
+                    event["surfaceOp"] = op["op"]
+                events.append({"type": "notification", "method": "session.event", "payload": {"event": event}})
+    try:
+        return deepseek_events_to_actf(events), model, reason, events
+    except ValueError as exc:
+        # Roller 拒绝历史替换等事件。保留原始语义，不跳过事件强行拼接。
+        return None, model, str(exc), events
+
+
+def _taichu(path: Path):
+    """只投影真实的输入、模型回复和工具结果，跳过重复的消息引用和运行检查点。"""
+    rows = []
+    model = "unknown"
+    context = None
+    reason = None
+    with path.open("rb") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            kind, data = event["event"], event["payload"]
+            if kind == "model_input" and context is None:
+                context = data
+                continue
+            if kind == "context_compaction":
+                reason = "上下文已压缩"
+                continue
+
+            # 账本对同一回复有多种记录，只从 model_output 和 tool_result 各取一次。
+            if kind == "message" and data.get("role") == "user":
+                msg = data
+            elif kind == "model_output":
+                msg = dict(data["assistant"], role="assistant")
+                model = msg["model"]
+                usage = msg.get("usage") or {}
+                cache_read = usage.get("cache_read", 0)
+                cache_write = usage.get("cache_write", 0)
+                cached = cache_read + cache_write
+                # TaiChu 的 input 可能已含缓存。用总量反推含缓存输入，再扣除 Roller 会加回的部分。
+                msg["usage"] = dict(usage, cacheRead=cache_read, cacheWrite=cache_write)
+                if cached:
+                    prompt_tokens = usage["total_tokens"] - usage["output"]
+                    if prompt_tokens < cached or prompt_tokens not in (usage["input"], usage["input"] + cached):
+                        raise ValueError("TaiChu 输入与缓存用量不一致")
+                    msg["usage"]["input"] = prompt_tokens - cached
+            elif kind == "tool_result":
+                msg = tool_result(data["tool_call_id"], data["tool_name"], data["content"], data["is_error"])
+            else:
+                continue
+            rows.append({"type": "message", "timestamp": event.get("timestamp"), "message": msg})
+    if context is None:
+        raise ValueError("缺少 TaiChu 模型输入")
+    tools = [{"type": "function", "function": t} for t in context["tools"]]
+    actf = openclaw_events_to_actf(rows, system_prompts=[context["system_prompt"]], tools=tools)
+    return actf, model, reason, path
+
+
+def _convert(task: Path, kind: str, path: Path, sid: str, tmp: Path):
+    """返回 ACTF、模型名、跳过 SFT 的原因和轨迹来源（文件路径或还原后的事件列表）。"""
+    if kind == "openclaw":
+        return _openclaw(task, path, sid, tmp)
+    if kind == "hermes":
+        return _hermes(task, path)
+    if kind == "dsh":
+        return _dsh(task, path)
+    if kind == "taichu":
+        return _taichu(path)
+    if kind == "pi":
+        session = read_pi_session(path, session_id=sid)
+        actf = convert_pi_session_trace(session)
+        model = next((m["model"] for m in session.messages() if m.get("model")), "unknown")
+        # Pi 的 SFT 按模型调用分段。这里只校验并记录不可用原因，不把分段混入普通 SFT。
+        try:
+            verify_pi_session_sft(session, path)
+        except SFTConversionError as exc:
+            actf["sft_unavailable_reason"] = str(exc)
+        return actf, model, actf.get("sft_unavailable_reason") or "Pi 仅支持逐次调用分段", path
+
+    if kind == "claude-code":
+        # 子 Agent 的记录合并进主轨迹，匹配代理请求时仍只认主会话的响应 ID。
+        children = sorted(p for p in (path.with_suffix("") / "subagents").rglob("*.jsonl") if not p.is_symlink())
+        if children:
+            rows = combine_session_files([path, *children], tmp / "trace.jsonl")
+            path = tmp / "trace.jsonl"
+        else:
+            rows = read_jsonl(path)
+        replies = [r["message"] for r in rows if r.get("type") == "assistant" and not r.get("isSidechain")]
+        ids = {m["id"] for m in replies if m.get("id")}
+        requests = (row["req"] for row in _proxy_rows(task, ids))
+        actf = convert_claude_code_trace(rows, requests, ordered=bool(children))
+        model = next((m["model"] for m in replies if m.get("model") and m["model"] != "<synthetic>"), "unknown")
+        compacted = any(r.get("subtype") == "compact_boundary" and not r.get("isSidechain") for r in rows)
+        reason = "上下文已压缩" if compacted else None
+        if actf["tools"] is None:
+            reason = "缺少可核对的工具定义"
+        return actf, model, reason, path
+
+    # Codex 的工具定义属于每一次 Responses 请求，包括没有工具调用的最后一轮。
+    rows = read_jsonl(path)
+    session_id = rows[0]["payload"]["id"]
+    snapshots = []
+    for row in _proxy_rows(task):
+        if not session_id or not row["path"].endswith("/responses") or row["req"].get("prompt_cache_key") != session_id:
+            continue
+        res = row["res"]
+        if not (any(c.get("type") == "response.completed" for c in res.get("chunks") or [])
+                or (res.get("json") or {}).get("status") == "completed"):
+            continue
+        snapshots.append({"seq": len(snapshots) + 1, "snapshot": tool_snapshot(row["req"])})
+    events = [r["payload"].get("type") for r in rows if r["type"] == "event_msg"]
+    actf = convert_codex_trace(rows, snapshots)
+    model = next((r["payload"]["model"] for r in rows if r["type"] == "turn_context"
+                  and r["payload"].get("model")), "unknown")
+    reason = None
+    if any(r.get("type") == "compacted" for r in rows):
+        reason = "上下文已压缩"
+    elif "turn_aborted" in events:
+        reason = "会话中断"
+    return actf, model, reason, path
+
+
+def _sessions(stats: dict):
+    """只读取任务统计选中的主轨迹。OpenClaw 的一个 SQLite 文件可包含多个会话。"""
+    for agent in stats["agents"]:
+        if not agent["trajectory"]:
+            continue
+        path = Path(agent["trajectory"]).resolve()
+        if path.suffix == ".sqlite":
+            with _open_db(path) as db:
+                for sid, in db.execute("SELECT DISTINCT session_id FROM transcript_events ORDER BY session_id"):
+                    yield path, sid
+        elif stats["harness"] == "pi":
+            with path.open("rb") as stream:
+                yield path, json.loads(stream.readline())["id"]
+        else:
+            yield path, ""
+
+
+def _sample_usage(kind: str, steps: list, sample: Path, sid: str) -> dict:
+    """只汇总当前样本。任务统计可能包含多个会话，不能直接当作单个样本的用量。"""
+    usage = {}
+    if kind == "pi":
+        # Pi 的 ACTF 不含 token 数，从已导出的原始轨迹中只取选中分支的助手回复。
+        session = read_pi_session(sample / "trace.jsonl", session_id=sid)
+        for message in session.messages():
+            if message["role"] != "assistant" or not isinstance(message.get("usage"), dict):
+                continue
+            for field, key in (("input", "input_tokens"), ("output", "output_tokens"),
+                               ("cacheRead", "cache_read_tokens"), ("cacheWrite", "cache_write_tokens"),
+                               ("totalTokens", "total_tokens")):
+                value = message["usage"].get(field)
+                if type(value) is int and value >= 0:
+                    usage[key] = usage.get(key, 0) + value
+        return usage
+
+    metrics = [s.get("metric") or {} for s in steps]
+    for field, key in (("prompt_tokens_len", "input_tokens"), ("completion_tokens_len", "output_tokens"),
+                       ("cache_read_tokens", "cache_read_tokens"), ("cache_write_tokens", "cache_write_tokens")):
+        values = [m.get(field, m.get(field + "_len")) for m in metrics]
+        if values and all(type(n) is int and n >= 0 for n in values):
+            usage[key] = sum(values)
+    if "input_tokens" in usage and "output_tokens" in usage:
+        usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
+    # 这些框架在 ACTF 中已把缓存计入输入，在 Roller 用量表中则单独列出。
+    if kind in {"openclaw", "claude-code", "dsh"} and "input_tokens" in usage:
+        usage["input_tokens"] -= usage.get("cache_read_tokens", 0) + usage.get("cache_write_tokens", 0)
+    return usage
+
+
+def export_roller(stats: dict, task: Path, output: Path) -> None:
+    """从任务目录读取代理记录，按主轨迹转换，最后汇总通过校验的 SFT。"""
+    kind = stats["harness"]
+    if kind == "openclaw-tui":
+        kind = "openclaw"
+    paths = list(_sessions(stats))
+    if not paths:
+        print(f"[roller] {kind} 未找到主会话，跳过转换")
+        return
+
+    sfts = []
+    written = 0
+    for i, (path, sid) in enumerate(paths):
+        try:
+            with TemporaryDirectory(prefix="roller-") as temp:
+                actf, model, reason, trace = _convert(task, kind, path, sid, Path(temp))
+                # 单会话直接展示在 roller/ 下，多会话按模型和会话分目录，避免同名覆盖。
+                sample = output
+                if len(paths) > 1:
+                    name = f"{i:08d}_{safe_component(stats['task'])}__{safe_component(sid or path.stem)}"
+                    sample = output / "samples" / safe_component(model) / name
+                sample.mkdir(parents=True, exist_ok=True)
+                if isinstance(trace, Path):
+                    shutil.copyfile(trace, sample / "trace.jsonl")
+                else:
+                    write_jsonl(sample / "trace.jsonl", trace)
+            if actf is None:
+                raise ValueError(reason)
+            steps = actf["steps"]
+            if not steps and kind != "pi":
+                raise ValueError("缺少有效的 Assistant 消息")
+            atomic_write_json(sample / "trace_ACTF.json", actf)
+            written += 1
+            # 有效轨迹不一定适合训练。缺少上下文或最后一轮仍在等工具结果时保留 ACTF。
+            if not reason:
+                try:
+                    sft = actf_to_sft(actf)
+                except ValueError as exc:
+                    reason = str(exc)
+            if not reason and (steps[-1]["assistant_content"].get("tool_calls") or
+                               steps[-1]["metric"].get("stop_reason") in {"error", "aborted", "length", "max_tokens"}):
+                reason = "会话未正常收尾"
+            if reason:
+                print(f"{path} 跳过 SFT：{reason}", file=sys.stderr)
+            else:
+                atomic_write_json(sample / "trace_SFT.json", sft)
+                sfts.append(sample / "trace_SFT.json")
+        except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, zstandard.ZstdError) as exc:
+            print(f"[roller] {path} 转换失败：{exc}", file=sys.stderr)
+            continue
+
+        # 与 Roller 离线导入一致，ok 表示轨迹已导入。此时 Hive 还没有判定任务成败。
+        timing = {k: actf[k] for k in ("started_at", "finished_at") if actf.get(k)}
+        if len(timing) == 2:
+            try:
+                start, end = (datetime.fromisoformat(str(t).replace("Z", "+00:00")) for t in timing.values())
+                if end >= start:
+                    timing["elapsed_seconds"] = round((end - start).total_seconds(), 3)
+            except (ValueError, TypeError):
+                pass  # 时间格式异常或时区不一致时保留原值，不推算耗时。
+        runtime = {}
+        if reason:
+            runtime["trajectory_conversion"] = {"status": "unavailable", "target": "sft", "error": reason}
+        info = {
+            "schema_version": "roller.sample/v1", "task_id": stats["task"],
+            "request_index": i, "sample_index": i, "sample_count": len(paths),
+            "harness": stats["harness"], "model": model, "model_label": model,
+            "status": "ok", "error": None, "attempts": [],
+            "timing": timing,
+            "trajectory": {
+                "raw": "trace.jsonl", "raw_schema": _RAW_SCHEMAS.get(kind),
+                "actf": "trace_ACTF.json", "actf_schema": actf.get("schema_version"),
+                "sft": None if reason else "trace_SFT.json",
+            },
+            "runtime": runtime, "provenance": {"import": {"source_path": str(path)}},
+        }
+        # 附加信息写入失败时，仍要汇总已生成的训练样本并继续处理下一会话。
+        try:
+            info["usage"] = _sample_usage(kind, steps, sample, sid)
+            atomic_write_json(sample / "info.json", info)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[roller] {path} 写入样本信息失败：{exc}", file=sys.stderr)
+    if written:
+        # Hive 仍从 logs/ 读取原件。另存同一份统计，单独下载 roller/ 时也能查看。
+        try:
+            atomic_write_json(output / "traj_stats_result.json", stats)
+        except OSError as exc:
+            print(f"[roller] 写入任务统计副本失败：{exc}", file=sys.stderr)
+        # Pi 等没有普通训练样本的情况，保留空的汇总文件。
+        write_jsonl(output / "sft.jsonl", (json.loads(p.read_bytes()) for p in sfts))
+    print(f"[roller] 会话 {len(paths)}，ACTF {written}，SFT {len(sfts)}，转换失败 {len(paths) - written}")
