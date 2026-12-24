@@ -568,6 +568,20 @@ class TaichuAgent:
                              if line.strip() and not line.startswith(noise)]
                     if lines:
                         failure_message += f": {lines[-1][:300]}"
+                # ledger 最后一行仅供参考
+                ledger_path = evidence_dir / ((result.get("artifacts") or {}).get(
+                    "native_ledger_path") or "native/taichu-session-ledger.jsonl")
+                try:
+                    ledger_last = ledger_path.read_text(
+                        encoding="utf-8", errors="replace").strip().splitlines()[-1]
+                    logger.warning(
+                        "[taichu ledger 最后一行，仅供参考] "
+                        "agent=%s session=%s %s",
+                        self.agent_name, self.session_name, ledger_last)
+                except (OSError, IndexError) as read_error:
+                    logger.warning(
+                        "[taichu ledger 最后一行读取失败] agent=%s session=%s %s",
+                        self.agent_name, self.session_name, read_error)
 
             return ExecutionResult(
                 success=success,

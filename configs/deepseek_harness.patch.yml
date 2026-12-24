@@ -1,0 +1,21 @@
+# dsh 0.3.x 的 profile 补丁层（dsh --profile sdk --patch <this file>）。
+# 0.3.x 的 runtime 组合由 bundle 行组成，settings.yaml 不再是 provider 来源；
+# 这里把 configs/deepseek_harness.cordis.yml 里仓库自定义的部分映射到行 id。
+#
+# 其余能力由 sdk profile 自带，不需要在这里重复：
+#   agent / sessions / bash / fs / web / 工具注册  → dsh-base
+#   sessions 根目录 = dshHomePath('sessions') = $DSH_HOME/sessions（hive 按此路径收 traj）
+#
+# 覆盖是按行整块替换 config（不深合并），所以被覆盖的行要写全字段。
+
+# 多 provider 适配器：sdk profile 里这行默认 dormant（零路由），
+# providers 由 dsh_client 从 settings.yaml 组装后经 DSH_LLM_PI_AI_PROVIDERS 传入。
+- id: llm-pi-ai
+  config:
+    providers: !!js JSON.parse(process.env.DSH_LLM_PI_AI_PROVIDERS ?? '{}')
+
+# 每个 agent 自己的 system prompt（dsh_client 通过 DSH_SYSTEM_PROMPT 注入）。
+- id: system-prompt
+  config:
+    persona: !!js process.env.DSH_SYSTEM_PROMPT ?? ''
+    personaPrefix: ''

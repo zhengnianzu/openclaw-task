@@ -1,8 +1,8 @@
 """DeepSeek Harness (DSH) Python SDK 客户端 —— 薄封装。
 
 - 从 ``~/.dsh/settings.yaml`` 读默认 ``provider``、``model`` 和 ``llm-pi-ai.providers``;
--  .credentials.yaml 复写到 ``settings.yaml.credentials``, 作为 ``apiKeyEnv`` 环境变量注入;
-- 每个 ``(agent, session)`` 复用一个 :class:`DeepSeekHarness`
+- 每个 ``(agent, session)`` 复用一个 :class:`DeepSeekHarness`;
+- runtime 由 ``dsh_home`` + ``profile`` + ``patches`` 启动 (configs/deepseek_harness.patch.yml)。
 """
 
 from __future__ import annotations
@@ -124,16 +124,21 @@ def resolve_dsh_home(value: Optional[str] = None) -> Path:
     return Path(configured).expanduser().resolve()
 
 
-def resolve_dsh_cordis(value: Optional[str] = None) -> Path:
-    """项目内自定义 Cordis 配置 (注入 llm-pi-ai providers / system prompt)。"""
+def resolve_dsh_patch(value: Optional[str] = None) -> Path:
+    """项目内的 profile 补丁层 (把旧 cordis 组合映射到 0.3.x 的 bundle 行 id)。
 
-    configured = value or os.environ.get("DSH_CORDIS_CONFIG")
+    ``DSH_PATCH`` 优先, 否则用仓库内 ``configs/deepseek_harness.patch.yml``。
+    0.3.x 的 sdk profile 里 ``llm-pi-ai`` 行默认 dormant, 只有通过补丁把
+    providers 填进该行, 自定义 provider 才会注册出 adapter。
+    """
+
+    configured = value or os.environ.get("DSH_PATCH")
     if configured:
         return Path(configured).expanduser().resolve()
     return (
         Path(__file__).resolve().parents[1]
         / "configs"
-        / "deepseek_harness.cordis.yml"
+        / "deepseek_harness.patch.yml"
     )
 
 
@@ -168,22 +173,14 @@ def _load_default_route(dsh_home: Path) -> tuple[str, str]:
 
 
 def _load_credentials(dsh_home: Path) -> Dict[str, str]:
-    """读 ``{ENV_NAME: value}``, 由 provider.apiKeyEnv 引用。
-
-    优先来源: ``settings.yaml`` 顶层 ``credentials`` 段;
-    向后兼容: 若不存在, 回退旧的 ``.credentials.yaml`` 中的 ``refs`` 段。
-    """
+    """读 ``settings.yaml`` 顶层 ``credentials`` 段，由 provider.apiKeyEnv 引用。"""
 
     settings = _load_yaml(dsh_home / "settings.yaml")
     inline = settings.get("credentials") if isinstance(settings, dict) else None
-    legacy_data = _load_yaml(dsh_home / ".credentials.yaml")
-    legacy = legacy_data.get("refs") if isinstance(legacy_data, dict) else None
 
     merged: Dict[str, str] = {}
-    for source in (legacy, inline):  # inline 后写, 覆盖 legacy 同名 key
-        if not isinstance(source, dict):
-            continue
-        for k, v in source.items():
+    if isinstance(inline, dict):
+        for k, v in inline.items():
             if isinstance(v, (str, int)):
                 merged[str(k)] = str(v)
     return merged
@@ -223,7 +220,10 @@ def _extract_usage(events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         if event.get("type") != "assistant/message":
             continue
         data = event.get("data")
-        usage = data.get("usage") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            continue
+        message = data.get("message")
+        usage = message.get("usage") if isinstance(message, dict) else None
         if not isinstance(usage, dict):
             continue
         for key, value in usage.items():
@@ -344,17 +344,10 @@ class DshAgent:
         return session_cwd
 
     def _ensure_harness(self, cwd: Path) -> DeepSeekHarness:
-        """按需创建 SDK runtime; 参数直接以 kwargs 传给 :class:`DeepSeekHarness`。"""
+        """按需创建 SDK runtime；0.3.x 用 dsh_home + profile + patches 启动。"""
 
         if self._harness is not None:
             return self._harness
-
-        session_root = (
-            self._client.session_root
-            / self.agent_name
-            / self.session_name
-        )
-        session_root.mkdir(parents=True, exist_ok=True)
 
         env = _build_env(
             self._client.providers,
@@ -368,16 +361,21 @@ class DshAgent:
             "model": self._defaults.model,
             "cwd": str(cwd),
             "runtime_cwd": str(cwd),
-            "session_root": str(session_root),
-            "cordis": str(self._client.cordis_path),
+            "dsh_home": str(self._client.dsh_home),
+            "profile": self._client.profile,
+            "patches": tuple(str(path) for path in self._client.patches),
             "env": env,
         }
 
         self._harness = DeepSeekHarness(**kwargs)
         logger.info(
-            "DSH runtime 已创建: agent=%s session=%s provider=%s model=%s cwd=%s",
+            "DSH runtime 已创建: agent=%s session=%s dsh_home=%s profile=%s "
+            "patches=%s provider=%s model=%s cwd=%s",
             self.agent_name,
             self.session_name,
+            self._client.dsh_home,
+            self._client.profile,
+            [str(path) for path in self._client.patches],
             self._defaults.model_provider,
             self._defaults.model,
             cwd,
@@ -477,27 +475,46 @@ class DshAgent:
 class DshClient:
     """管理按 (agent, session) 隔离的 DSH SDK runtime 与共享配置。
 
-    读一次 ``~/.dsh/settings.yaml`` + ``~/.dsh/.credentials.yaml`` 缓存下来,
-    后续每个 :class:`DshAgent` 直接把这些值拼进 :class:`DeepSeekHarness` 的 kwargs。
+    读一次 ``settings.yaml`` 的 provider/model/credentials，后续每个
+    :class:`DshAgent` 以 ``dsh_home`` + ``profile`` + ``patches`` 启动 runtime。
     """
 
     def __init__(
         self,
         *,
         dsh_home: Optional[Path] = None,
-        session_root: Optional[Path] = None,
-        cordis_path: Optional[Path] = None,
+        profile: str = "sdk",
+        patch_path: Optional[Path] = None,
+        patches: Optional[List[Path]] = None,
         tools_enabled: bool = True,
         nonstream_providers: Optional[List[str]] = None,
     ):
         self.dsh_home = (dsh_home or resolve_dsh_home()).expanduser().resolve()
-        self.cordis_path = (
-            cordis_path or resolve_dsh_cordis()
+        self.dsh_home.mkdir(parents=True, exist_ok=True)
+
+        # 0.3.x: 组合 = sdk profile 的 bundle 行 + 补丁层。项目补丁把
+        # llm-pi-ai / system-prompt 这些仓库自定义行覆盖进来。
+        self.profile = (profile or "sdk").strip()
+        if not self.profile:
+            raise DshHarnessError("DSH profile 不能为空")
+        self.patch_path = (
+            patch_path or resolve_dsh_patch()
         ).expanduser().resolve()
-        self.session_root = (
-            session_root or (self.dsh_home / "sessions")
-        ).expanduser().resolve()
-        self.session_root.mkdir(parents=True, exist_ok=True)
+        raw_patches = (
+            list(patches)
+            if patches is not None
+            else [
+                Path(item).expanduser()
+                for item in os.environ.get("DSH_PATCHES", "").split(os.pathsep)
+                if item.strip()
+            ]
+        )
+        self.patches: tuple[Path, ...] = tuple(
+            dict.fromkeys(
+                [self.patch_path]
+                + [Path(item).expanduser().resolve() for item in raw_patches]
+            )
+        )
 
         # 一次性把 provider/credential 读进内存, DshAgent 直接引用。
         self.providers: Dict[str, Dict[str, Any]] = _load_providers(self.dsh_home)
@@ -514,15 +531,16 @@ class DshClient:
         self._nonstream_bridge: Optional[DshNonstreamBridge] = None
 
     async def __aenter__(self) -> "DshClient":
-        if not self.cordis_path.is_file():
-            raise DshHarnessError(
-                f"DSH Cordis 配置不存在: {self.cordis_path}"
-            )
+        for patch in self.patches:
+            if not patch.is_file():
+                raise DshHarnessError(f"DSH patch 文件不存在: {patch}")
         await self._activate_nonstream_bridge()
         logger.info(
-            "DSH SDK 已就绪: cordis=%s session_root=%s provider=%s model=%s",
-            self.cordis_path,
-            self.session_root,
+            "DSH SDK 已就绪: dsh_home=%s profile=%s patches=%s "
+            "provider=%s model=%s",
+            self.dsh_home,
+            self.profile,
+            [str(path) for path in self.patches],
             self.default_provider,
             self.default_model,
         )
@@ -597,17 +615,22 @@ class DshClient:
 async def build_dsh_client(
     *,
     dsh_home: Optional[str] = None,
-    session_root: Optional[str] = None,
-    cordis_path: Optional[str] = None,
+    profile: str = "sdk",
+    patch: Optional[str] = None,
+    patches: Optional[List[str]] = None,
     tools_enabled: bool = True,
     nonstream: Optional[List[str]] = None,
 ) -> DshClient:
-    """使用部署阶段已准备好的 ~/.dsh 配置构建客户端。"""
+    """使用部署阶段已准备好的 dsh_home 构建客户端。"""
 
     return DshClient(
         dsh_home=Path(dsh_home).expanduser() if dsh_home else None,
-        session_root=Path(session_root).expanduser() if session_root else None,
-        cordis_path=Path(cordis_path).expanduser() if cordis_path else None,
+        profile=profile,
+        patch_path=Path(patch).expanduser() if patch else None,
+        patches=(
+            [Path(item).expanduser() for item in patches]
+            if patches is not None else None
+        ),
         tools_enabled=tools_enabled,
         nonstream_providers=nonstream,
     )

@@ -52,33 +52,38 @@ OpenClaw 原生侧负责：
 
 ## 2. 版本分流与镜像布局
 
-### 2.1 版本探测
+### 2.1 平台与版本探测
 
-模块加载时会执行：
+架构由 task JSON 的 `system.platform` 决定，与 Taichu 一致；`HarnessAutomation`
+把它传给 `build_openclaw_local_client()`，由 `OpenclawPlatform.resolve()` 在同一处
+完成版本探测、Node/CLI 入口解析和命令生成。客户端实例随后固定该版本，
+`--message-file` 与 SQLite 轨迹分支都以实例版本为准。
 
-```bash
-openclaw --version
+```json
+"system": {"platform": ["windows"]}
 ```
 
-客户端用正则提取 `YYYY.M.P` 形式的版本号，命令失败或 3 秒内未返回时降级为 `2026.6.6`。版本值在模块加载时写入 `OC_TUI_VERSION`，运行中不会再次探测。
+未提供 `system.platform` 时才按当前 Python 宿主推断平台。版本探测失败或无法
+识别版本时统一降级为 `2026.6.6`。
 
-因此，镜像中的 `openclaw` 命令必须在 `PATH` 中且能正常返回版本。仅设置 `OPENCLAW_DIR` 不会改变前面的版本探测结果。
+### 2.2 当前平台运行时
 
-### 2.2 当前内置运行时映射
-
-| 检测版本 | 默认 Node.js | 默认 OpenClaw 目录 | 消息方式 |
+| 任务平台 | 版本探测 | 默认启动命令 | 消息方式 |
 | --- | --- | --- | --- |
-| 精确等于 `2026.10.6` | `/usr/local/node26/bin/node` | `/usr/local/node26/lib/node_modules/openclaw` | `--message-file` |
-| 其他版本或探测失败 | `/usr/local/node24/bin/node` | `/usr/local/node24/lib/node_modules/openclaw` | `--message` |
+| `linux` + `2026.10.6` | `openclaw --version` | `/usr/local/node26/bin/node /usr/local/node26/lib/node_modules/openclaw/openclaw.mjs` | `--message-file` |
+| `linux` + 其他版本 | `openclaw --version` | `/usr/local/node24/bin/node /usr/local/node24/lib/node_modules/openclaw/openclaw.mjs` | `--message` |
+| `windows` | `cmd.exe /d /c openclaw --version` | 从 `openclaw.cmd` 推导旁的 `node_modules/openclaw/openclaw.mjs`，用 `node.exe` 直接执行 | 按实际版本 |
 
-当前分支条件是**精确比较 `2026.10.6`**。包括 `2026.8.2`、未来版本以及无法识别的版本在内，都会进入默认分支。升级 OpenClaw 前必须验证 CLI 参数、Node.js 版本和配置 schema，不能仅替换 npm 包。
+Windows 无法推导真实 `openclaw.mjs` 时退回 `cmd.exe /d /c openclaw`；此时消息
+参数会经过 cmd，需避免 shell 元字符。`OPENCLAW_DIR` 显式指向已构建目录时，
+两个平台都直接执行 `<node> <OPENCLAW_DIR>/openclaw.mjs`。
 
 ### 2.3 环境变量
 
 | 环境变量 | 未设置时 | 用途 |
 | --- | --- | --- |
-| `OPENCLAW_DIR` | 使用版本映射中的目录 | 必须指向直接包含 `openclaw.mjs` 的目录 |
-| `OPENCLAW_LOCAL_NODE` | 使用版本映射中的 Node.js | Node.js 可执行文件或绝对路径 |
+| `OPENCLAW_DIR` | Linux 使用版本映射；Windows 从 npm shim 推导 | 必须指向直接包含 `openclaw.mjs` 的目录 |
+| `OPENCLAW_LOCAL_NODE` | Linux 使用版本映射；Windows 使用 PATH 中的 `node.exe` | Node.js 可执行文件或绝对路径 |
 
 示例：
 
@@ -87,9 +92,9 @@ export OPENCLAW_DIR=/opt/openclaw
 export OPENCLAW_LOCAL_NODE=/usr/local/bin/node
 ```
 
-如果映射目录或 `OPENCLAW_DIR/openclaw.mjs` 不存在，客户端会从 `PATH` 查找 `openclaw`。当找到的是 npm shim 时，会尝试推导同级的 `node_modules/openclaw/openclaw.mjs`。
-
-> PATH 回退只负责寻找 OpenClaw 入口；Node.js 仍使用 `OPENCLAW_LOCAL_NODE` 或版本映射值。
+Linux 映射目录或 `OPENCLAW_DIR/openclaw.mjs` 不存在时，会从 `PATH` 查找
+`openclaw` 并推导同级的 `node_modules/openclaw/openclaw.mjs`。Windows 优先查找
+`openclaw.cmd`，避免 npm 同时提供的无扩展名 POSIX shim。
 
 ## 3. 镜像内安装建议
 
@@ -385,11 +390,15 @@ python harness_automation.py \
 
 ### 版本探测错误
 
-确认 `PATH` 中的 `openclaw --version` 能在 3 秒内返回正确版本。如果探测失败，客户端会按 `2026.6.6` 和默认运行时处理，即使 `OPENCLAW_DIR` 指向其他版本。
+确认 `system.platform` 与实际沙箱一致。Linux 需要 `PATH` 中的 `openclaw --version`
+在 3 秒内返回；Windows 通过 `cmd.exe /d /c openclaw --version` 探测。探测失败时
+客户端按 `2026.6.6` 处理，但命令仍按所选平台解析。
 
 ### 未找到 OpenClaw 入口
 
-确认映射目录存在，或将 `OPENCLAW_DIR` 指向直接包含 `openclaw.mjs` 的目录。若只依赖 PATH 回退，还要确认 npm shim 可以推导到实际包目录。
+确认镜像已安装 OpenClaw，或将 `OPENCLAW_DIR` 指向直接包含 `openclaw.mjs` 的目录。
+Linux 只依赖 PATH 回退时，需确认 npm shim 能推导到实际包目录；Windows 优先使用
+`openclaw.cmd`，并可自动使用同级的 `node_modules/openclaw/openclaw.mjs`。
 
 ### Agent 未配置
 

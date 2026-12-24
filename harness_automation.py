@@ -344,8 +344,9 @@ class HarnessAutomation:
         )
         from src.executor import execute_queries
 
-
-        async with await build_opencode_client() as client:
+        async with await build_opencode_client(
+            platform=self.config.system.platform
+        ) as client:
             self.client = client
 
             await self._setup_workspaces()
@@ -379,7 +380,9 @@ class HarnessAutomation:
         )
         from src.executor import execute_queries
 
-        async with await build_claudecode_client() as client:
+        async with await build_claudecode_client(
+            platform=self.config.system.platform
+        ) as client:
             self.client = client
             await self._setup_workspaces()
 
@@ -486,7 +489,9 @@ class HarnessAutomation:
         from src.executor import execute_queries
 
         # Pi CLI、models.json/settings.json 由部署流程预先准备。
-        async with await build_pi_client() as client:
+        async with await build_pi_client(
+            platform=self.config.system.platform
+        ) as client:
             self.client = client
             await self._setup_workspaces()
 
@@ -526,7 +531,9 @@ class HarnessAutomation:
         from src.executor import execute_queries
 
         # 标准 $GROK_HOME/config.toml 由部署流程准备；harness 只调用 CLI。
-        async with await build_grok_client() as client:
+        async with await build_grok_client(
+            platform=self.config.system.platform
+        ) as client:
             self.client = client
             await self._setup_workspaces()
 
@@ -601,7 +608,9 @@ class HarnessAutomation:
         from src.openclaw_local_client import build_openclaw_local_client, execute_openclaw_local
         from src.executor import execute_queries
 
-        async with await build_openclaw_local_client(self.workspace_manager) as client:
+        async with await build_openclaw_local_client(
+            self.workspace_manager, platform=self.config.system.platform
+        ) as client:
             self.client = client
             for agent_config in self.config.agents:
                 client.setup_agent(agent_config, self.agent_overrides.get(agent_config.name))

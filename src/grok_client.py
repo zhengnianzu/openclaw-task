@@ -31,6 +31,24 @@ class GrokHarnessError(RuntimeError):
     """Grok CLI、配置或 headless 返回结果不可用。"""
 
 
+@dataclass(frozen=True)
+class GrokPlatform:
+    """显式维护各平台的 Grok CLI 位置。"""
+
+    name: str
+    command: List[str]
+
+    @classmethod
+    def resolve(cls, platform: Any = None) -> "GrokPlatform":
+        name = (
+            platform[0] if platform
+            else ("windows" if os.name == "nt" else "linux")
+        )
+        if name == "windows":
+            return cls(name, [r"C:\ProgramData\OmniEnv\tools\grok\grok.exe"])
+        return cls(name, ["/usr/local/bin/grok"])
+
+
 @dataclass
 class ToolCall:
     """一次 Grok 工具调用及其输入、输出和耗时（从 chat_history.jsonl 提取）。"""
@@ -262,7 +280,7 @@ class GrokAgent:
         """组装单轮 Grok headless 命令。"""
 
         command = [
-            self._client.command,
+            *self._client.command,
             "--cwd",
             str(cwd),
             "--output-format",
@@ -434,12 +452,17 @@ class GrokClient:
 
     def __init__(
         self,
-        command: str = "grok",
+        command: Optional[Any] = None,
         grok_home: Optional[Path] = None,
+        platform: Any = None,
     ):
         """保存 CLI 位置并初始化 Agent 会话缓存。"""
 
-        self.command = command
+        self.platform = GrokPlatform.resolve(platform)
+        self.command = (
+            [command] if isinstance(command, str)
+            else list(command or self.platform.command)
+        )
         self.grok_home = (grok_home or resolve_grok_home()).expanduser().resolve()
         self._agents: Dict[tuple[str, str], GrokAgent] = {}
         self._agent_defaults: Dict[str, _AgentDefaults] = {}
@@ -497,10 +520,13 @@ class GrokClient:
 
 async def build_grok_client(
     grok_home: Optional[str] = None,
+    platform: Any = None,
 ) -> GrokClient:
     """使用部署环境已有的 Grok 配置创建客户端。"""
 
-    return GrokClient(grok_home=resolve_grok_home(grok_home))
+    return GrokClient(
+        grok_home=resolve_grok_home(grok_home), platform=platform
+    )
 
 
 class GrokWorkspaceManager(BaseWorkspaceManager):

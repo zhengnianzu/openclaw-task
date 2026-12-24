@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -75,6 +76,72 @@ def _read_cc_small_fast_model() -> Optional[str]:
 
 class ClaudecodeError(RuntimeError):
     """Claude Code SDK 调用失败 (含底层 ClaudeSDKError / 超时 / 空响应)。"""
+
+
+@dataclass(frozen=True)
+class ClaudecodePlatform:
+    """集中维护各平台的 Claude CLI、Node 和 MCP 显式位置。"""
+
+    name: str
+    cli_path: str
+    node: Optional[str]
+    npx: Optional[str]
+    image_reading_path: Optional[Path]
+
+    @classmethod
+    def resolve(cls, platform: Any = None) -> "ClaudecodePlatform":
+        name = platform[0]
+        cli = cls._find_cli(name)
+        image = cls._find_image_reading()
+        if name == "windows":
+            return cls(name, cli, shutil.which("node.exe"),
+                       shutil.which("npx.cmd"), image)
+        if name == "harmony_pc_x86":
+            return cls(name, cli, shutil.which("node"),
+                       shutil.which("npx"), image)
+        return cls(name, cli, shutil.which("node"),
+                   shutil.which("npx"), image)
+
+    @staticmethod
+    def _find_cli(name: str) -> str:
+        executable = "claude.exe" if name == "windows" else "claude"
+        configured = (
+            os.environ.get("CLAUDE_CODE_CLI_PATH")
+            or os.environ.get("CLAUDE_CLI_PATH")
+        )
+        bundled = (
+            Path(r"C:\Program Files\Python311\Lib\site-packages")
+            if name == "windows"
+            else Path("/usr/local/lib/python3.12/site-packages")
+        ) / "claude_agent_sdk" / "_bundled" / executable
+        candidates = [Path(configured).expanduser()] if configured else []
+        candidates += [bundled, Path("~/.local/bin").expanduser() / executable]
+        if name != "windows":
+            candidates.append(Path("/usr/local/bin") / executable)
+        if found := shutil.which(executable):
+            candidates.append(Path(found))
+
+        for candidate in candidates:
+            if candidate.is_file() and (
+                name != "windows" or candidate.suffix.lower() == ".exe"
+            ):
+                return str(candidate.resolve())
+        raise ClaudecodeError(
+            f"未找到 Claude CLI (platform={name}, exe={executable})；"
+            "请设置 CLAUDE_CODE_CLI_PATH"
+        )
+
+    @staticmethod
+    def _find_image_reading() -> Optional[Path]:
+        configured = os.environ.get("IMAGE_READING_PATH")
+        candidates = [Path(configured).expanduser()] if configured else []
+        candidates.append(
+            Path("~/claude_code_image_reading_tool/mcp-image-reading/server.js")
+            .expanduser()
+        )
+        return next(
+            (path.resolve() for path in candidates if path.is_file()), None
+        )
 
 
 # ============================================================================
@@ -250,26 +317,38 @@ class ClaudecodeAgent:
         self._last_result_at: Optional[float] = None
 
     def _build_options(self) -> ClaudeAgentOptions:
+        platform = self._client.platform
         mcp_servers: Dict[str, Any] = {}
         if os.environ.get("MCP_PLAYWRIGHT", "off") == "on":
-            mcp_servers["playwright"] = {
-                "command": "npx",
-                "args": ["@playwright/mcp@latest", "--browser", "chromium"],
-            }
-        if os.environ.get("IMAGE_READING", "off") == "on":
-            image_reading_path = os.environ.get("IMAGE_READING_PATH")
-            if image_reading_path:
-                mcp_servers["image-reading"] = {
-                    "command": "node",
-                    "args": [image_reading_path],
+            if platform.npx:
+                mcp_servers["playwright"] = {
+                    "command": platform.npx,
+                    "args": ["@playwright/mcp@latest", "--browser", "chromium"],
                 }
             else:
-                logger.warning("IMAGE_READING=on but IMAGE_READING_PATH not set; skipping")
+                logger.warning(
+                    "MCP_PLAYWRIGHT=on 但 platform=%s 未找到 npx，跳过",
+                    platform.name,
+                )
+        if os.environ.get("IMAGE_READING", "off") == "on":
+            image_reading_path = platform.image_reading_path
+            if image_reading_path and platform.node:
+                mcp_servers["image-reading"] = {
+                    "command": platform.node,
+                    "args": [str(image_reading_path)],
+                }
+            else:
+                logger.warning(
+                    "IMAGE_READING=on 但 platform=%s 缺少 node 或 MCP server，跳过",
+                    platform.name,
+                )
         kwargs: Dict[str, Any] = {
             "permission_mode": self._permission_mode,
             # 显式告诉 SDK:让 claude CLI 子进程去读 settings.json。
             "setting_sources": ["user", "project"],
             "mcp_servers": mcp_servers,
+            # 不依赖 PATH/默认探测：每个平台都显式指定 CLI 位置。
+            "cli_path": platform.cli_path,
         }
         kwargs["system_prompt"] = {
             "type": "preset",
@@ -291,18 +370,26 @@ class ClaudecodeAgent:
             return self._sdk
         options = self._build_options()
         sdk = ClaudeSDKClient(options=options)
+        platform = self._client.platform
         try:
             # connect() 不传 prompt → 自动用空 stream,保持连接以便后续 .query()
-            await sdk.connect()
+            await asyncio.wait_for(sdk.connect(), timeout=120)
         except Exception as e:
             raise ClaudecodeError(
                 f"ClaudeSDKClient.connect 失败 (agent={self.agent_name} "
-                f"session={self.session_name}): {e}"
+                f"session={self.session_name}, platform={platform.name}, "
+                f"cli={platform.cli_path}): {e}"
             ) from e
         self._sdk = sdk
         logger.debug(
-            "ClaudeSDKClient connected: agent=%s session=%s model=%r cwd=%s",
-            self.agent_name, self.session_name, self._model, self._cwd,
+            "ClaudeSDKClient connected: agent=%s session=%s platform=%s "
+            "cli=%s model=%r cwd=%s",
+            self.agent_name,
+            self.session_name,
+            platform.name,
+            platform.cli_path,
+            self._model,
+            self._cwd,
         )
         return sdk
 
@@ -598,7 +685,8 @@ class ClaudecodeClient:
     每个 (agent_name, session_name) 持有一个独立的 ClaudeSDKClient 子进程。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, platform: Any = None) -> None:
+        self.platform = ClaudecodePlatform.resolve(platform)
         self._agents: Dict[tuple, ClaudecodeAgent] = {}
         self._agent_defaults: Dict[str, Dict[str, Any]] = {}
 
@@ -690,11 +778,13 @@ class ClaudecodeClient:
 # 工厂函数
 # ============================================================================
 
-async def build_claudecode_client() -> ClaudecodeClient:
-    client = ClaudecodeClient()
+async def build_claudecode_client(platform: Any = None) -> ClaudecodeClient:
+    client = ClaudecodeClient(platform=platform)
     logger.info(
         "Claude Code 客户端 (claude_agent_sdk / SubprocessCLI) 就绪;"
-        "需要 claude CLI 已安装并能拉起 (claude --version)。"
+        "platform=%s, cli=%s",
+        client.platform.name,
+        client.platform.cli_path,
     )
     return client
 
