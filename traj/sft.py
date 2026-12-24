@@ -11,7 +11,9 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
-from .codex import tool_index
+from .codex import _content_text, _normalize_output_block, _reasoning_text, tool_index
+
+INCOMPLETE_STOPS = {"length", "max_tokens", "error", "aborted"}
 
 
 class SFTConversionError(ValueError):
@@ -268,13 +270,51 @@ def _captured_messages(messages, anthropic):
             yield result
 
 
+def _responses_messages(items, instructions=""):
+    """Responses 把思考、文本、工具调用拆成多个 item。按一次回复合并，保留请求重放的摘要。"""
+    system = [instructions.strip()] if instructions else []
+    messages = []
+    for item in items:
+        kind, role = item["type"], item.get("role")
+        if kind == "message" and role in {"developer", "system"}:
+            system.append(_content_text(item["content"]).strip())
+        elif kind in {"function_call_output", "custom_tool_call_output"} or role == "user":
+            value = item["content"] if role == "user" else item["output"]
+            if isinstance(value, list):
+                value = [_normalize_output_block(block) for block in value]
+            msg = {"role": "user" if role == "user" else "tool", "content": _message_content(value, kind, separator="")}
+            if msg["role"] == "tool":
+                msg["tool_call_id"] = item["call_id"]
+            messages.append(msg)
+        elif kind in {"reasoning", "function_call", "custom_tool_call"} or role == "assistant":
+            if not messages or messages[-1]["role"] != "assistant":
+                messages.append(dict(role="assistant", content="", reasoning_content="", tool_calls=[]))
+            msg = messages[-1]
+            if kind in {"function_call", "custom_tool_call"}:
+                call = dict(item, id=item["call_id"], native_type=kind)
+                msg["tool_calls"].append(_responses_tool_call(call, kind))
+            else:
+                field = "reasoning_content" if kind == "reasoning" else "content"
+                text = _reasoning_text(item) if kind == "reasoning" else _content_text(item["content"])
+                msg[field] = "\n\n".join(filter(None, (msg[field], text)))
+        else:
+            raise SFTConversionError(f"无法无损转换 Responses 的 {kind}")
+    if system:
+        messages.insert(0, {"role": "system", "content": "\n\n".join(system)})
+    return messages
+
+
 def _same_calls(sent, recorded):
     # Harness 重放时可能重写 ID、补默认参数。模型实际发出的每个参数都必须保留。
     if len(sent) != len(recorded):
         return False
     for a, b in zip(sent, recorded):
+        if "custom" in a or "custom" in b:
+            if a != b:
+                return False
+            continue
         left, right = a["function"], b.get("function", b)
-        if left["name"] != right["name"]:
+        if left["name"] != right["name"] or left.get("namespace") != right.get("namespace"):
             return False
         args = json.loads(_arguments_json(right.get("arguments", {}), "arguments"))
         if any(k not in args or args[k] != v for k, v in json.loads(left["arguments"]).items()):
@@ -302,7 +342,7 @@ def _window_break(previous, prompt, tools):
                         and _same_calls(a, b)):
                     continue
                 # Roller 的诊断按原始参数字符串比较，仅忽略重放时可能变化的工具 ID。
-                if [c["function"] for c in a] != [c["function"] for c in b]:
+                if [c[c["type"]] for c in a] != [c[c["type"]] for c in b]:
                     difference = "tool_calls"
                 elif old.get("reasoning_content") != new.get("reasoning_content"):
                     difference = "reasoning"
@@ -314,6 +354,13 @@ def _window_break(previous, prompt, tools):
             return {"reason": "assistant_beyond_prefix", "message_index": i}
 
 
+def _check_reply(step, index):
+    # 后续重试成功也不能把中途截断的回复当作训练目标。原始事件和 ACTF 仍完整保留。
+    reason = (step.get("metric") or {}).get("stop_reason")
+    if reason in INCOMPLETE_STOPS:
+        raise SFTConversionError(f"第 {index + 1} 步回复未正常结束（{reason}）")
+
+
 def build_segments(steps, calls):
     """逐次核对主会话响应。全部步骤匹配后才允许写文件，避免把半条轨迹交给训练。"""
     windows = []
@@ -322,19 +369,29 @@ def build_segments(steps, calls):
         if i >= len(steps) or not call_id or call_id in seen:
             raise SFTConversionError("主会话代理请求缺少唯一标识或数量不符")
         seen.add(call_id)
-        target, = _captured_messages([reply], anthropic)
+        _check_reply(steps[i], i)
         expected = steps[i]["assistant_content"]
-        if (target["role"] != "assistant" or target["content"] != expected["content"]
-                or not _same_calls(target["tool_calls"], expected.get("tool_calls", []))):
+        tools = request.get("tools", [])
+        if "input" in request and isinstance(reply, list):
+            prompt = _responses_messages(request["input"], request.get("instructions"))
+            target, = _responses_messages(reply)
+            recorded = [_responses_tool_call(c, "tool_calls") for c in expected.get("tool_calls", [])]
+            same_calls = target.get("tool_calls") == recorded
+            if recorded and not tools:
+                raise SFTConversionError(f"第 {i + 1} 步 Codex 缺少工具定义")
+        else:
+            target, = _captured_messages([reply], anthropic)
+            same_calls = _same_calls(target.get("tool_calls", []), expected.get("tool_calls", []))
+            messages = request["messages"]
+            if anthropic:
+                if request.get("system"):
+                    messages = [{"role": "system", "content": request["system"]}, *messages]
+                tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
+                          "parameters": t.get("input_schema", {})}} for t in tools]
+            prompt = list(_captured_messages(messages, anthropic))
+        if target["role"] != "assistant" or target["content"] != expected["content"] or not same_calls:
             raise SFTConversionError(f"第 {i + 1} 步与代理响应不一致")
         target["reasoning_content"] = expected.get("reasoning_content", target["reasoning_content"])
-        messages, tools = request["messages"], request.get("tools", [])
-        if anthropic:
-            if request.get("system"):
-                messages = [{"role": "system", "content": request["system"]}, *messages]
-            tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
-                      "parameters": t.get("input_schema", {})}} for t in tools]
-        prompt = list(_captured_messages(messages, anthropic))
         if not prompt or not isinstance(tools, list):
             raise SFTConversionError("分段缺少真实输入或工具定义格式异常")
         change = _window_break(windows[-1][1], prompt, tools) if windows and not boundary else None
@@ -396,6 +453,7 @@ def actf_to_sft(trajectory: Mapping[str, Any]) -> dict[str, Any]:
         prefix = f"steps[{step_index}]"
         if not isinstance(step, dict):
             raise SFTConversionError(f"{prefix} must be an object")
+        _check_reply(step, step_index)
 
         extra = step.get("extra")
         if isinstance(extra, Mapping):

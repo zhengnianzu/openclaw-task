@@ -6,10 +6,10 @@ from argparse import Namespace
 from collections import defaultdict
 from pathlib import Path
 
-from .export_roller import _proxy_rows, _segment_calls
+from .export_roller import _proxy_rows, _segment_calls, _sessions
 from .panguml import convert_task_outputs_to_panguml as pg
 from .pi import read_pi_session
-from .sft import _responses_tool_call, build_segments
+from .sft import INCOMPLETE_STOPS, _responses_tool_call, build_segments
 from .storage import atomic_write_json, write_jsonl
 
 
@@ -44,8 +44,11 @@ def _actf_windows(task, sample, info, sid):
                 if msg.get("provider") == "openclaw" and msg.get("model") == "gateway-injected":
                     injected.add(pg._tool_result_text(msg["content"]))
 
+    incomplete = bool(injected)
     messages = [{"role": "system", "content": system or ""}]
     for step in actf["steps"]:
+        if (step.get("metric") or {}).get("stop_reason") in INCOMPLETE_STOPS:
+            incomplete = True
         if step.get("user_content"):
             messages.append({"role": "user", "content": step["user_content"]})
         reply = step["assistant_content"]
@@ -59,7 +62,7 @@ def _actf_windows(task, sample, info, sid):
         for result in step.get("observation", []):
             messages.append({"role": "tool", "tool_call_id": result.get("toolCallId", result.get("tool_call_id")),
                              "content": result["content"]})
-    return [({}, {"messages": messages, "tools": tools or []})], bool(injected)
+    return [({}, {"messages": messages, "tools": tools or []})], incomplete
 
 
 def _roller_segments(task, sample):
@@ -72,12 +75,16 @@ def _roller_segments(task, sample):
     sid = (header.get("session_id") or header.get("id") or (header.get("payload") or {}).get("id")
            or path.stem.removeprefix("session_"))
     windows = trace.get("sft_segments") or [{"path": trace["sft"]}]
-    injected = False
+    incomplete = False
     if windows[0]["path"]:
         # 长会话按窗口读取，避免同时持有两份完整的分段消息。
         records = (json.loads((sample / meta["path"]).read_bytes()) for meta in windows)
     else:
-        pairs, injected = _actf_windows(task, sample, info, sid)
+        # 窗口校验失败时，线性 ACTF 不能还原摘要或被改写的工具结果。
+        error = info.get("runtime", {}).get("trajectory_conversion", {}).get("error", "")
+        if info["harness"] in {"codex", "taichu"} and error.startswith(("压缩会话", "SFT 校验失败")):
+            raise ValueError(error)
+        pairs, incomplete = _actf_windows(task, sample, info, sid)
         windows, records = zip(*pairs)
 
     segments, contexts = [], []
@@ -138,7 +145,7 @@ def _roller_segments(task, sample):
             None, window.get("boundary_event_id"),
             windows[i + 1].get("boundary_event_id") if i + 1 < len(windows) else None))
         contexts.append((system, tools))
-    return path, sid, segments, contexts, injected
+    return path, sid, segments, contexts, incomplete
 
 
 def _last_review(task, queries):
@@ -177,7 +184,7 @@ def export_panguml(stats: dict, task: Path, output: Path) -> None:
     claude = stats["harness"] == "claude-code"
     roller = output.parent / "roller"
     if claude:
-        sources = [Path(a["trajectory"]) for a in stats["agents"] if a["trajectory"]]
+        sources = list(dict.fromkeys(path for path, _ in _sessions(stats, task)))
     else:
         sources = [p.parent for p in sorted(roller.rglob("info.json"))]
     if not sources:
@@ -194,10 +201,24 @@ def export_panguml(stats: dict, task: Path, output: Path) -> None:
     for source in sources:
         try:
             if claude:
-                path, sid, injected = source, source.stem, False
+                path, sid = source, source.stem
                 segments = pg.convert_trajectory(path)
                 # 只取主会话各窗口能匹配到的第一份真实请求，不混入子代理、摘要或评审请求。
                 windows = {rid: i for i, seg in enumerate(segments) for rid in seg.response_ids}
+                # 附件脚本会合并相邻回复，重试成功后也可能保留被截断的思考。
+                # 用原始消息 ID 定位受影响的窗口，其他窗口仍按附件规则分类。
+                truncated = set()
+                with path.open(encoding="utf-8-sig", errors="replace") as stream:
+                    for line in stream:
+                        if '"stop_reason"' not in line:
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        msg = row.get("message") if isinstance(row, dict) and row.get("type") == "assistant" else None
+                        if isinstance(msg, dict) and msg.get("stop_reason") in INCOMPLETE_STOPS and msg.get("id") in windows:
+                            truncated.add(windows[msg["id"]])
                 contexts = [("", []) for _ in segments]
                 matched = set()
                 for row in _proxy_rows(task, windows.keys()):
@@ -209,7 +230,8 @@ def export_panguml(stats: dict, task: Path, output: Path) -> None:
                         contexts[index] = (pg._tool_result_text(req.get("system") or ""), req.get("tools") or [])
                         matched.add(index)
             else:
-                path, sid, segments, contexts, injected = _roller_segments(task, source)
+                path, sid, segments, contexts, incomplete = _roller_segments(task, source)
+                truncated = {0} if incomplete else set()  # ACTF 回退只有一个窗口。
             labels = pg.classify_segments(segments)
             # DSH 会在问题后追加技能提醒，Codex 会在问题前附带运行环境。仅在匹配时去掉这些包装。
             for seg in segments:
@@ -227,8 +249,8 @@ def export_panguml(stats: dict, task: Path, output: Path) -> None:
         for i, (segment, context, track) in enumerate(zip(segments, contexts, labels), 1):
             if track is None:
                 continue
-            # 网关报错保留用于排查，不能当作模型的正常回复。
-            if injected:
+            # 网关报错或未正常结束的回复只保留用于排查。
+            if i - 1 in truncated:
                 track = "truncated"
             system, tools = context
             try:

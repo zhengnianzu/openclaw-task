@@ -72,8 +72,10 @@ header .dot{background:#27b479;box-shadow:0 0 0 4px #19895419;margin-left:9px}
 .pill.purple{background:#f1ecff;color:var(--purple)}
 .pill.blue{background:#e9f3ff;color:var(--blue)}
 footer{padding:9px 10px;border-top:1px solid var(--edge);justify-content:space-between}
-#bar{padding:14px 16px 11px;border-bottom:1px solid var(--edge);flex:none}
-#bar h2{font-size:17px;letter-spacing:-.03em}
+#bar{padding:11px 15px;border-bottom:1px solid var(--edge);flex:none;max-height:62%;overflow:auto}
+#bar h2{font-size:17px;letter-spacing:-.03em;max-width:60%}
+#bar #modelName{letter-spacing:0;text-transform:none;font-weight:500;font-size:11px}
+#path{display:none}
 #chips,.controls,#formats{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
 #chips .pill{font-weight:500}
 .controls button,#formats button,.tabs button,footer button,#dismiss{padding:4px 9px;border-radius:7px;font-size:11px;color:var(--dim);border-color:var(--edge)}
@@ -84,6 +86,16 @@ footer{padding:9px 10px;border-top:1px solid var(--edge);justify-content:space-b
 #windowNav{display:contents}
 #windowNav:has(.window){display:flex;align-items:center;gap:5px;flex:1 1 215px;max-width:320px}
 #formats .window{padding:4px 7px}
+#timeline:not(:empty){margin-top:8px;font-size:11px;color:var(--dim)}
+#timeline .track{display:grid;gap:3px;overflow-x:auto;margin-top:4px;padding-bottom:2px;align-items:stretch}
+#timeline button{padding:3px 4px;border-radius:6px;font-size:11px;color:var(--green);background:#eff8f4;border-color:#d1e9de}
+#timeline .track button{display:block;line-height:1.45}
+#timeline .track .changed{background:#fff6e5;border-color:#efd7ad;color:#885018}
+#timeline .row{gap:6px}
+#timeline .row .why{margin-left:auto;color:#795019;background:none;border:0}
+#timeline .track .pg{color:#5e43a6;background:#f5f2ff;border-color:#e6dfff}
+#timeline button:hover,#timeline .selected{box-shadow:inset 0 0 0 1px currentColor}
+#timeline .track .linked{border-color:currentColor}
 .jump{margin:6px 0 10px;color:var(--green);font-size:11px}
 #fileHint{position:fixed;z-index:10;pointer-events:none;width:max-content;max-width:min(350px,calc(100vw - 20px));padding:11px 14px;border-radius:10px;background:#18352d;color:#fff;box-shadow:0 5px 18px #13292130}
 #fileHint .path{color:#a3e7ce;overflow-wrap:anywhere}
@@ -128,6 +140,18 @@ img{display:block;max-width:100%;height:auto;max-height:480px;object-fit:contain
 img.large{max-height:none;cursor:zoom-out}
 .tabs{padding:8px;gap:3px;border-bottom:1px solid var(--edge);flex-wrap:wrap}
 .tabs button{background:none;border:1px solid transparent;padding:4px 7px}
+.analysis{padding:5px 8px;background:#f7f9f6}
+.analysis button{flex:1;white-space:nowrap}
+.analysis button.on{background:var(--green);color:white}
+#side .check{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:9px 0;border-bottom:1px solid var(--edge);font-size:12px}
+#side .check .pill{white-space:normal;text-align:right;font-size:11px}
+#side select{width:100%;margin:0 0 8px;font-size:12px}
+.delta{border-radius:8px;padding:9px 11px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:230px;overflow:auto}
+.before{background:#fff1ec;color:#842d19}.before mark{color:inherit;background:#ffcfc1}
+.after{background:var(--mint);color:#075b46}.after mark{color:inherit;background:#a6e2ca}
+.branch{border-left:2px solid #b9dbc9;margin:8px 0 8px 5px;padding:0 0 2px 12px}
+.branch .pill{margin:0 4px 4px 0}
+.branch .jump{display:block;text-align:left;white-space:normal;width:100%;padding:6px 8px}
 #side{padding:13px;flex:1}
 dl{display:grid;grid-template-columns:30% minmax(0,1fr);gap:7px 9px;font-size:12px}
 dt{color:var(--dim)}
@@ -239,13 +263,14 @@ dd{font-weight:600;white-space:pre-wrap}
       </div>
     </div>
     <div id="bar" hidden>
-      <div class="row"><span id="modelName" class="eyebrow grow cut"></span><div class="row" id="labels"></div></div>
-      <h2 id="name" class="cut"></h2><div class="sub cut" id="path"></div>
+      <div class="row"><h2 id="name" class="cut"></h2><span id="modelName" class="grow cut sub"></span><div class="row" id="labels"></div></div>
+      <div id="path"></div>
       <div id="chips"></div>
       <div id="formats">
         <select id="pgTrack" aria-label="筛选 PanguML 分类" hidden></select>
         <div id="windowNav"><select id="samples" aria-label="选择训练样本或上下文窗口" hidden></select></div>
       </div>
+      <div id="timeline" aria-label="分段和完整轨迹的对应关系"></div>
       <div class="controls">
         <button id="expand">展开全部</button><button id="thinking">展开思考</button><button id="target" hidden>跳到新回复</button><button id="images" aria-pressed="false" hidden>只看含图记录</button><button id="inspect">详情栏</button>
         <input id="query" type="search" placeholder="搜索轨迹或调用 ID" aria-label="搜索轨迹">
@@ -259,6 +284,9 @@ dd{font-weight:600;white-space:pre-wrap}
     <div class="head"><div><div class="eyebrow">INSPECTOR</div><h2>执行详情</h2></div><button id="dismiss" aria-label="收起详情栏" title="收起详情栏" hidden>×</button></div>
     <nav class="tabs row" aria-label="查看详情">
       <button data-tab="overview" class="on">概览</button><button data-tab="system">系统提示词</button><button data-tab="tools">工具</button><button data-tab="json">JSON</button>
+    </nav>
+    <nav class="tabs row analysis" aria-label="轨迹分析">
+      <button data-tab="diff">分段差异</button><button data-tab="agents">子助手树</button><button data-tab="checks">完整性检查</button>
     </nav>
     <div id="side" class="scroll">
       <div class="help"><b>PanguML · converted*.jsonl</b>按会话查看各分类的窗口，切换原版和评价版，核对训练权重和评分。</div>
@@ -280,16 +308,17 @@ const $ = id => document.getElementById(id);
 const array = x => Array.isArray(x) ? x : [];
 const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const pretty = x => typeof x === 'string' ? x : JSON.stringify(x, null, 2);
-const names = ['trace_actf.json','trace_sft.json','sft.jsonl','trace.jsonl','sft_segments.jsonl'];
+const names = ['trace_actf.json','trace_sft.json','sft.jsonl','trace.jsonl','sft_segments.jsonl','subagents.jsonl'];
 const roles = new Map(Object.entries({system:'系统提示词',user:'用户',assistant:'助手',tool:'工具结果',toolResult:'工具结果',developer:'开发者'}));
 const catalog = [];
-const labels = ['ACTF','SFT','训练样本集','原始事件','分段 SFT'];
+const labels = ['ACTF','SFT','训练样本集','原始事件','分段 SFT','子助手事件'];
 const pgName = /^converted(?:_(fold|l1|truncated))?(_with_eval)?\.jsonl$/i;
 const pgLabels = {main:'main · 普通',fold:'fold · 分段',l1:'l1 · 末条未完',truncated:'truncated · 截断',rules:'已过滤'};
 const pgTracks = {main:'普通会话',fold:'拆分后的上下文窗口',l1:'已有实质回答，末条仍在调用工具或缺少正文',truncated:'截断或需单独核查的记录'};
 const fileHelp = new Map([
   ['filter_stats.json', ['各分类有多少条记录','核对过滤规则和转换错误']],
   ['trace.jsonl', ['发生了什么','追溯、调试']],
+  ['subagents.jsonl', ['子助手独立记录了什么','按子会话查看原始事件，不计入主助手的训练目标']],
   ['trace_actf.json', ['怎么完成的','可视化、轨迹分析']],
   ['trace_sft.json', ['模型应该怎么回答','单样本训练与检查']],
   ['sft.jsonl', ['有哪些可用训练样本','批量训练']],
@@ -319,21 +348,21 @@ function el(tag, cls, ...children) {
 // 标签和详情栏共用一个提示框，放到滚动区域外，避免被面板边缘裁掉。
 const hint = $('fileHint');
 const hideHint = () => hint.hidden = true;
-function fileHint(node,path) {
-  const help = /(^|\/)rules\/[^/]+\/converted\.jsonl$/i.test(path) ?
-    ['命中过滤规则的窗口','核对工具名称或参数'] : fileHelp.get(path.split('/').at(-1).toLowerCase());
+function fileHint(node,path,note) {
+  const help = note || (/(^|\/)rules\/[^/]+\/converted\.jsonl$/i.test(path) ?
+    ['命中过滤规则的窗口','核对工具名称或参数'] : fileHelp.get(path.split('/').at(-1).toLowerCase()));
   if (!help) { node.title = path; return; }
-  const [focus,use] = help;
-  node.setAttribute('aria-description',[path,focus,use].join('，'));
+  const [focus,use] = note ? [note] : help;
+  node.setAttribute('aria-description',[path,focus,use].filter(Boolean).join('，'));
   node.onmouseenter = node.onfocus = () => {
-    hint.replaceChildren(el('div','path',path),el('dl','',
+    hint.replaceChildren(el('div','path',path),note ? el('p','',note) : el('dl','',
       el('dt','','核心关注点'),el('dd','',focus),el('dt','','主要用途'),el('dd','',use)));
     hint.hidden = false;
     const r = node.getBoundingClientRect();
     const left = r.left + (r.width - hint.offsetWidth) / 2;
     const above = r.top - hint.offsetHeight - 8;
     hint.style.left = Math.max(10,Math.min(left,innerWidth - hint.offsetWidth - 10)) + 'px';
-    hint.style.top = (above >= 10 ? above : r.bottom + 8) + 'px';
+    hint.style.top = Math.max(8,Math.min(innerHeight-hint.offsetHeight-8,above >= 10 ? above : r.bottom + 8)) + 'px';
   };
   node.onmouseleave = node.onblur = hideHint;
   node.addEventListener('click',hideHint);
@@ -448,6 +477,7 @@ async function panguSessions(dir,files) {
         const id = meta.unique_info?.uuid || meta.context_window || item.path+'#'+line;
         if (!session.windows.has(id)) {
           session.windows.set(id,{id,index:meta.context_window,total:meta.context_windows,track:item.track,
+            boundary:meta.unique_info?.compact_segment?.start_compact_uuid,
             entries:[],results:new Set(data.messages.filter(m => m?.role === 'tool').map(resultId))});
         }
         const slot = session.windows.get(id);
@@ -476,6 +506,7 @@ async function panguSessions(dir,files) {
     const pgFiles = new Map([...(prior?.pgFiles || []),...files].map(item => [item.path,item]));
     if (prior) catalog.splice(catalog.indexOf(prior),1);
     return {dir,pg,pgFiles:[...pgFiles.values()],pgStats:stats || prior?.pgStats,session:meta.session_id,task,
+      origin:meta.unique_info?.path,
       name:task || dir.split('/').at(-2) || files[0].file.name,
       files:[...new Set(pg.flatMap(w => w.entries.map(e => e.item)))],
       model:str(meta.teacher),harness:str(meta.harness),info:{},hive:{},m:{},evaluations:[],
@@ -581,9 +612,23 @@ async function addFiles(items) {
       const name = task || parent || (group.length === 1 ? group[0].file.name : '本地轨迹') + ' · ' + id;
       const record = {id,dir,files:group,info,hive,evaluations,run,name,task,model:str(info.model),harness:str(info.harness) || str(hive.harness),
         imported:!!info.provenance?.import,status:str(info.status),error:str(info.error),title:str(info.title),m:{}};
+      record.origin = info.provenance?.import?.source_path;
       const actf = group.find(f => f.format === 0);
       if (actf) {
-        try { record.m = metrics(await readJSON(actf.file)); }
+        try {
+          const data = await readJSON(actf.file);
+          record.m = metrics(data);
+          // 与 PanguML 一样，只在匹配评审时去掉框架附带的环境和技能说明。
+          if (info.sample_count > 1 || new Set(evaluations.map(e => e.query)).size > 1) {
+            record.queries = new Set(array(data.steps).map(step => {
+              const value = step.user_content;
+              let text = (str(value) || array(value).map(p => str(p?.text)).filter(Boolean).join('\n')).trim();
+              if (record.harness === 'codex') text = text.replace(/^<environment_context>[\s\S]*?<\/environment_context>/,'');
+              if (record.harness === 'dsh') text = text.split('\n\n<system-reminder>')[0];
+              return text.trim();
+            }).filter(Boolean));
+          }
+        }
         catch { record.readError = 'ACTF 读取失败'; }
       }
       const raw = group.find(f => f.format === 3);
@@ -600,35 +645,48 @@ async function addFiles(items) {
           }
         } catch { record.readError = '原始事件读取失败'; }
       }
-      const bench = info.runtime?.bench;
-      if (bench) {
-        record.bench = bench;
-        record.graderError = bench.error || bench.scores?.error;
-        const score = bench.scores?.[bench.score_key || 'overall_score'];
-        if (Number.isFinite(score) && !record.graderError) record.score = score;
-      } else if (evaluations.length) {
-        // 同一任务可能有多个问题。只有一次运行的同一问题才能选出最近的有效评分。
-        const groups = new Set(evaluations.map(e => JSON.stringify([e.run_id,e.agent_name,e.query])));
-        const scored = evaluations.filter(e => !e.error && Number.isFinite(e.evaluation?.completion));
-        if (groups.size === 1 && scored.length) {
-          const last = scored.at(-1);
-          record.score = last.evaluation.completion;
-          const done = array(hive.agents).find(a => a.agent === last.agent_name)?.task_done;
-          const stage = done === true && last === evaluations.at(-1) ? '最终评分' : '阶段评分';
-          record.scoreSource = 'Hive 第 ' + last.turn + ' 轮' + stage;
-        } else if (evaluations.every(e => e.error)) {
-          record.scoreSource = '评审失败';
-        }
-      } else if (Number.isFinite(hive.best_completion)) {
-        // 单独导入 roller/ 时，任务统计只保留首次评审的完成度。
-        record.score = hive.best_completion;
-        record.scoreSource = 'Hive 首次评审';
-      }
       const usage = info.usage || {};
-      const m = record.m;
-      record.tokens = usage.total_tokens ?? m.tokens;
-      record.time = info.timing?.elapsed_seconds ?? usage.elapsed_seconds ?? m.duration;
+      record.tokens = usage.total_tokens ?? record.m.tokens;
+      record.time = info.timing?.elapsed_seconds ?? usage.elapsed_seconds ?? record.m.duration;
       batch.push(record);
+    }
+  }
+  for (const record of batch) {
+    // 多个主会话共用一份日志。只展示能唯一对应到当前会话的评审，不按目录顺序分配分数。
+    const {info,queries} = record;
+    const shared = info.sample_count > 1 || !!queries;
+    if (shared) {
+      const siblings = batch.filter(r => sampleRoot(r.dir) === sampleRoot(record.dir));
+      record.evaluations = record.evaluations.filter(e => {
+        const q = str(e.query).trim();
+        return (!e.agent_name || e.agent_name === 'main') && queries?.has(q) &&
+          !siblings.some(r => r !== record && r.queries?.has(q));
+      });
+    }
+    const {evaluations,hive} = record;
+    const bench = info.runtime?.bench;
+    if (bench) {
+      record.bench = bench;
+      record.graderError = bench.error || bench.scores?.error;
+      const score = bench.scores?.[bench.score_key || 'overall_score'];
+      if (Number.isFinite(score) && !record.graderError) record.score = score;
+    } else if (evaluations.length) {
+      // 同一任务可能有多个问题。只有一次运行的同一问题才能选出最近的有效评分。
+      const groups = new Set(evaluations.map(e => JSON.stringify([e.run_id,e.agent_name,e.query])));
+      const scored = evaluations.filter(e => !e.error && Number.isFinite(e.evaluation?.completion));
+      if (groups.size === 1 && scored.length) {
+        const last = scored.at(-1);
+        record.score = last.evaluation.completion;
+        const done = array(hive.agents).find(a => a.agent === last.agent_name)?.task_done;
+        const stage = queries ? '评分' : done === true && last === evaluations.at(-1) ? '最终评分' : '阶段评分';
+        record.scoreSource = 'Hive 第 ' + last.turn + ' 轮' + stage;
+      } else if (evaluations.every(e => e.error)) {
+        record.scoreSource = '评审失败';
+      }
+    } else if (!shared && Number.isFinite(hive.best_completion)) {
+      // 单独导入 roller/ 时，任务统计只保留首次评审的完成度。
+      record.score = hive.best_completion;
+      record.scoreSource = 'Hive 首次评审';
     }
   }
   for (const [dir,files] of pgDirs) {
@@ -639,6 +697,22 @@ async function addFiles(items) {
   }
   if (!batch.length) return toast('没有找到可查看的结果文件，请选择 JSON、JSONL 或任务文件夹。');
   catalog.push(...batch);
+  // 去掉格式目录和会话子目录，保留完整的任务目录。同一目录内仍按 task_id 区分合并导入的任务。
+  const origins = new Map();
+  for (const r of catalog) {
+    r.taskDir = sampleRoot(r.dir).replace(/(^|\/)(?:logs\/)?(?:roller|panguml)\/$/i,'$1');
+    r.groupKey = JSON.stringify([r.taskDir,r.task || r.id]);
+    if (!r.origin) continue;
+    r.peer = null;
+    const key = JSON.stringify([r.groupKey,r.origin]);
+    if (!origins.has(key)) origins.set(key,[]);
+    origins.get(key).push(r);
+  }
+  for (const [a,b,extra] of origins.values()) {
+    if (!b || extra || !!a.pg === !!b.pg) continue;
+    a.peer = b;
+    b.peer = a;
+  }
   if (bad) toast('有 ' + bad + ' 个附加信息文件无法读取，已跳过。');
   $('reset').hidden = false;
   $('home').hidden = true;
@@ -658,7 +732,7 @@ async function addFiles(items) {
 function summaryBar() {
   const n = catalog.length, count = fn => catalog.filter(fn).length;
   const distinct = fn => new Set(catalog.map(fn).filter(Boolean)).size;
-  const tasks = distinct(r => r.task || r.id);
+  const tasks = ['任务',number(distinct(r => r.groupKey)),catalog.some(r => r.taskDir) ? '按任务目录分组' : '按任务标识分组'];
   const recorded = count(r => r.status), ok = count(r => r.status === 'ok');
   const imported = recorded && catalog.every(r => !r.status || r.imported);
   const failed = count(r => ['error','failed','timeout'].includes(r.status));
@@ -668,7 +742,7 @@ function summaryBar() {
   const usage = run?.summary?.usage, tokens = catalog.map(r => r.tokens).filter(Number.isFinite);
   const pg = catalog.filter(r => r.pg), windows = pg.flatMap(r => r.pg);
   const stats = pg.length === n && n ? [
-    ['格式','PanguML','仅在本机读取'],['任务',number(distinct(r => r.task)),'按任务标识分组'],
+    ['格式','PanguML','仅在本机读取'],tasks,
     ['会话',number(pg.filter(r => r.pg.length).length),distinct(r => r.model)+' 个已识别模型'],
     ['已导入窗口',number(windows.length),'原版和评价版合并计数'],
     ['普通 / 分段',windows.filter(w => w.track === 'main').length+' / '+windows.filter(w => w.track === 'fold').length,'main / fold'],
@@ -676,7 +750,7 @@ function summaryBar() {
     ['有评分的会话',number(pg.filter(r => r.pg.some(w => w.score != null)).length),'有实际完成度记录']
   ] : [
     ['运行',run?.state || (run?.finished_at ? '已结束' : n ? '本地导入' : '待导入'),n ? '已读取 ' + n + ' 份记录' : '支持文件和目录'],
-    ['任务',number(tasks),'按任务标识分组'],[pg.length ? '导入记录' : '执行记录',number(n),pg.length ? (n-pg.length)+' Roller · '+pg.length+' PanguML' : distinct(r => r.model) + ' 个已识别模型'],
+    tasks,[pg.length ? '导入记录' : '执行记录',number(n),pg.length ? (n-pg.length)+' Roller · '+pg.length+' PanguML' : distinct(r => r.model) + ' 个已识别模型'],
     recorded ? [imported ? '导入成功' : '已完成',number(ok),imported ? '按轨迹统计' : '状态为 ok'] : ['执行步骤',total('steps'),all.length + ' 份 ACTF'],
     recorded ? ['失败',number(failed),'含 ' + count(r => r.status === 'timeout') + ' 次超时'] : ['工具调用',total('calls'),'按步骤统计'],
     ['TOKENS',number(usage?.total_tokens ?? sum(tokens)),usage?.request_count != null ? usage.request_count + ' 次请求' : tokens.length + ' 份有用量记录'],
@@ -702,7 +776,7 @@ function navigate(prefer = current) {
   if (sort === 'high' || sort === 'low') subset.sort((a,b) => a.score == null || b.score == null ?
     Number(a.score == null) - Number(b.score == null) : (a.score - b.score) * (sort === 'high' ? -1 : 1));
   for (const r of subset) {
-    const key = r.task || r.id;
+    const key = r.groupKey;
     if (!groups.has(key)) groups.set(key,[]);
     groups.get(key).push(r);
   }
@@ -718,12 +792,17 @@ function navigate(prefer = current) {
   $('list').replaceChildren();
   let active;
   for (const [i,group] of sliced.entries()) {
-    const h = el('h3','cut',el('small','',String(page*size+i+1)),group[0].name);
-    h.title = group[0].name;
+    const {taskDir,name} = group[0], folderName = taskDir.split('/').at(-2);
+    const h = el('h3','cut',el('small','',String(page*size+i+1)),folderName && folderName !== name ? folderName+' · '+name : name);
+    h.title = taskDir + name;
     const node = el('div','group',h);
     for (const r of group) {
-      const label = [r.pg && 'PanguML',r.harness,r.model].filter(Boolean).join(' · ') || (r.m.steps != null ? r.m.steps+' 步' : r.files[0]?.file.name || '无轨迹');
+      const info = r.pg ? r.peer?.info : r.info;
+      const session = info?.sample_count > 1 ? '会话 '+(info.sample_index+1) :
+        r.pg && group.filter(t => t.pg).length > 1 ? str(r.session).slice(-8) : '';
+      const label = [session,r.pg && 'PanguML',r.harness,r.model].filter(Boolean).join(' · ') || (r.m.steps != null ? r.m.steps+' 步' : r.files[0]?.file.name || '无轨迹');
       const b = el('button','entry',el('span','dot '+tone(r)),el('span','grow cut',label));
+      b.dataset.record = r.id;
       b.title = [label,r.session,r.dir,r.status,r.error].filter(Boolean).join('\n');
       if (r.bench || r.scoreSource) b.append(scoreChip(r));
       if (r.readError) b.append(pill('读取异常','error'));
@@ -731,11 +810,7 @@ function navigate(prefer = current) {
       else if (r.tokens != null) b.append(el('small','',number(r.tokens)+' tok'));
       else if (r.status) b.append(el('small','',r.status));
       else b.append(el('small','',r.files.length+' 个文件'));
-      b.onclick = () => {
-        $('list').querySelector('.active')?.classList.remove('active');
-        b.classList.add('active');
-        openFile(r,r.pg ? null : r.files[0]);
-      };
+      b.onclick = () => openFile(r,r.pg ? null : r.files[0]);
       if (r === prefer) active = b;
       node.append(b);
     }
@@ -760,6 +835,8 @@ function navigate(prefer = current) {
 
 async function openFile(record,item,index=0) {
   hideHint();
+  $('list').querySelector('.active')?.classList.remove('active');
+  $('list').querySelector('[data-record="'+record.id+'"]')?.classList.add('active');
   const stamp = ++version;
   current = record;
   source = item;
@@ -768,6 +845,8 @@ async function openFile(record,item,index=0) {
   warning = '';
   samples = [];
   $('samples').hidden = true;
+  $('samples').onmouseenter = $('samples').onfocus = null;
+  $('samples').removeAttribute('aria-description');
   $('samples').replaceChildren();
   $('pgTrack').hidden = true;
   $('query').value = '';
@@ -870,7 +949,113 @@ async function openFile(record,item,index=0) {
       $('samples').add(new Option((name === 'sft_segments.jsonl' ? '分段 ' : '样本 ') + (i + 1) + (desc ? ' · ' + desc : ''),i));
     });
   }
-  showData(samples[0]);
+  if (index && samples[index]) $('samples').selectedIndex = index;
+  showData(samples[index] || samples[0]);
+}
+
+function segmentReason(s) {
+  const change = s.window_break || {};
+  return s.boundary_source === 'initial' ? '会话起点' : s.boundary_source === 'native_boundary' ? '原生压缩' :
+    change.reason === 'assistant_beyond_prefix' ? '历史中增加助手回复' : change.difference === 'reasoning' ? '思考内容变化' :
+    change.reason === 'tools_changed' ? '工具定义变化' : change.difference === 'tool_calls' ? '工具调用变化' :
+    change.difference === 'image' ? '图片变化' : change.role === 'tool' ? '工具结果变化' : '历史变化';
+}
+// 按新回复定位 ACTF 步骤。历史消息可能跨段重复，不能把各段的消息条数直接相加。
+async function showTimeline(r) {
+  const host = $('timeline'), stamp = version;
+  host.replaceChildren();
+  const roller = r.pg ? r.peer : r, pg = r.pg ? r : r.peer;
+  const parts = array(roller?.info.trajectory?.sft_segments);
+  const file = roller?.files.find(f => f.format === 4);
+  const windows = pg?.pg || [];
+  if (!parts.length && windows.length < 2 && !(pgWindow?.total > 1)) return;
+  const native = parts.filter(s => s.boundary_source === 'native_boundary');
+  const changed = parts.filter(s => s.boundary_source === 'observed_context_change').length;
+  const actf = roller?.files.find(f => f.format === 0);
+  const head = el('div','row wrap');
+  const grid = el('div','track');
+  host.append(head,grid);
+  // Claude Code 的 PanguML 直接按原生压缩事件切窗，其他适配器复用 Roller 的分段。
+  const starts = parts.flatMap((s,i) => !i || roller.harness !== 'claude-code' ||
+    s.boundary_source === 'native_boundary' ? [i] : []);
+  // 部分目录只有某些分类文件。按原始窗口编号留出缺口，不能把后面的窗口往前挪。
+  const positions = new Map(windows.map((w,i) => [w.index,i]));
+  const paired = parts.length && windows.length && positions.size === windows.length && windows.every(w =>
+    w.total === starts.length && Number.isInteger(w.index) && w.index >= 1 && w.index <= w.total &&
+    (w.boundary || null) === (parts[starts[w.index-1]].boundary_event_id || null));
+  const showRoller = parts.length && (!r.pg || paired);
+  const selected = source?.format === 4 ? $('samples').selectedIndex : -1;
+  const win = paired && pgWindow ? pgWindow.index-1 : windows.indexOf(pgWindow);
+  // 一个 P 窗口可能含多个 R 段。优先展示本窗口内部的变化，其次看它的起点。
+  const start = pgWindow && paired ? starts[win] : selected;
+  r.diffIndex = pgWindow && paired && start+1 < (starts[win+1] ?? parts.length) ? start+1 :
+    start > 0 ? start : Math.max(1,parts.findIndex(s => s.window_break));
+  if (showRoller) {
+    head.append('Roller '+parts.length+' 段 · 压缩标记 '+native.length+' · 变化 '+changed);
+    if (paired) head.append(el('span','',' / PanguML '+windows.length+' / '+starts.length+' 窗'));
+    const why = el('button','why','分段差异 ↗');
+    fileHint(why,'如何读这张对照图','步骤只计新回复，历史可以重复。橙色表示请求历史或工具定义发生变化。'+
+      (roller.harness === 'claude-code' ? 'Claude Code 的 PanguML 只按原生压缩切窗。' : ''));
+    why.onclick = () => { $('space').classList.remove('hideSide'); document.querySelector('[data-tab="diff"]').click(); };
+    if (parts.length > 1) head.append(why);
+    // 分段可能含大图，按需逐份读，只缓存核对过的范围。缺文件时仍能查看切分原因。
+    if (!roller.ranges && actf && file && (file.parts || (source === file && samples.length === parts.length))) {
+      const ranges = [];
+      let end = 0;
+      for (let i=0; i<parts.length; i++) {
+        let data;
+        try { data = file.parts ? await readJSON(file.parts[i].file) : samples[i]; }
+        catch { break; }
+        if (stamp !== version) return;
+        if (!Number.isInteger(data?.target_start_index)) break;
+        const count = array(data.messages).slice(data.target_start_index).filter(m => m?.role === 'assistant').length;
+        if (!count) break;
+        ranges.push([end+1,end+count]);
+        end += count;
+      }
+      if (ranges.length === parts.length && end === roller.m.steps) roller.ranges = ranges;
+    }
+  } else head.append('PanguML 已导入 '+windows.length+' / '+(pgWindow?.total ?? '—')+' 窗 · 窗口数不等于压缩次数');
+  const range = (i,j=i) => {
+    if (!showRoller || !roller.ranges) return '';
+    const a = roller.ranges[i][0], b = roller.ranges[j][1];
+    return ' · 步 '+a+(a === b ? '' : '–'+b);
+  };
+  if (showRoller && actf && roller.m.steps) {
+    const full = el('button','','ACTF 全程 '+roller.m.steps+' 步');
+    const start = roller.ranges?.[pgWindow ? starts[win] : selected]?.[0];
+    full.onclick = async () => {
+      await openFile(roller,actf);
+      if (start && source === actf) revealMessage(start-1);
+    };
+    head.prepend(full);
+  }
+  grid.style.gridTemplateColumns = 'repeat('+(showRoller ? parts.length : windows.length)+',minmax(85px,1fr))';
+  if (showRoller) parts.forEach((s,i) => {
+    const change = s.window_break || {};
+    const linked = win >= 0 && i >= starts[win] && i < (starts[win+1] ?? parts.length);
+    const b = el('button',(s.window_break ? 'changed ' : '')+(selected === i ? 'selected' : linked ? 'linked' : ''),'R'+(i+1)+range(i));
+    fileHint(b,s.path,segmentReason(s)+(change.message_index != null ? '，历史第 '+(change.message_index+1)+' 条消息' : '')+'。点击查看该段，分段差异中可核对前后内容。');
+    b.disabled = !file;
+    b.onclick = () => openFile(roller,file,i);
+    grid.append(b);
+  });
+  if (paired || !showRoller) (paired ? starts : windows).forEach((_,i) => {
+    const position = paired ? positions.get(i+1) : i;
+    const w = windows[position];
+    const a = starts[i], b = (starts[i+1] ?? parts.length)-1;
+    const linked = paired && selected >= a && selected <= b;
+    const button = el('button','pg '+(i === win ? 'selected' : linked ? 'linked' : ''),
+      w ? 'P'+(w.index ?? '?')+range(a,b) : 'P'+(i+1)+' 未导入');
+    if (paired) button.style.gridColumn = 'span '+(b-a+1);
+    button.disabled = !w;
+    button.title = !w ? '当前文件中没有这个窗口' : paired ? '对应 Roller 第 '+(a+1)+(a === b ? '' : '–'+(b+1))+' 段' :
+      w.boundary ? '从原生压缩事件开始' : '查看窗口';
+    button.onclick = () => openFile(pg,null,position);
+    grid.append(button);
+  });
+  const active = grid.querySelector('.selected');
+  if (active) grid.scrollLeft = active.offsetLeft-grid.offsetLeft-(grid.clientWidth-active.offsetWidth)/2;
 }
 
 function showData(data) {
@@ -901,6 +1086,8 @@ function showData(data) {
   $('name').title = $('name').textContent = r.title || r.name;
   const line = pgWindow?.entries.find(e => e.item === source)?.line;
   $('path').title = $('path').textContent = line ? source.path+' · 第 '+line+' 行' : source?.parts?.[$('samples').selectedIndex]?.path || source?.path || r.dir;
+  $('name').title = $('name').textContent+'\n'+$('path').textContent;
+  $('modelName').title = $('modelName').textContent;
   const chips = $('chips');
   chips.replaceChildren();
   const chip = (value,unit) => { if (Number.isFinite(value)) chips.append(pill(number(value) + ' ' + unit)); };
@@ -947,14 +1134,16 @@ function showData(data) {
     }
   }
   $('formats').hidden = r.pg ? !pgWindow : r.files.length < 2 && $('samples').hidden;
+  showTimeline(r);
   const conversion = r.info.runtime?.trajectory_conversion;
   const segmented = r.files.some(f => f.format === 4);
   const reason = !segmented && (conversion?.target === 'sft' && conversion.error || m.reason);
   const hint = segmented && source?.format === 2 && !samples.length && '该会话按上下文窗口导出，请切换到「分段 SFT」。';
-  const pgHint = pgWindow?.track === 'truncated' ? '该窗口被归入 truncated，可能包含不完整的回复、工具结果或网关提示。' :
+  const pgHint = pgWindow?.track === 'truncated' ? '此窗口含未完成的回复、被截断的工具结果或网关提示等异常，单独保留供核查，不生成评价副本。' :
     pgWindow?.track === 'rules' ? '该记录命中过滤规则，未进入分类文件。' :
     pgWindow?.track === 'l1' ? 'l1 表示窗口末条回复未完，与评分等级无关。' : '';
-  $('notice').textContent = [warning,r.error,hint,pgHint,reason && '未生成训练样本，记录原因为 ' + pretty(reason)].filter(Boolean).join('　');
+  if (pgWindow) fileHint(r.pg.length === 1 ? chips.firstChild : $('samples'),$('path').textContent,pgHint || '选择当前会话中的其他窗口。');
+  $('notice').textContent = [warning,r.error,hint,pgWindow?.track !== 'l1' && pgHint,reason && '未生成训练样本，记录原因为 ' + pretty(reason)].filter(Boolean).join('　');
   $('notice').hidden = !$('notice').textContent;
   $('query').value = '';
   $('images').setAttribute('aria-pressed','false');
@@ -964,6 +1153,8 @@ function showData(data) {
 
 // 原始事件保留各个框架的结构，只提取列表摘要和常见消息用于预览。
 function eventInfo(r) {
+  const child = r.parent_session_id && r.session_id && object(r.record) ? r.session_id : '';
+  if (child) r = r.record;
   if (r.evaluator_agent && r.turn != null) {
     const score = r.evaluation?.completion;
     return {title:'第 ' + r.turn + ' 轮 · ' + (Number.isFinite(score) ? score + ' / 1' : '未评分'),
@@ -971,7 +1162,7 @@ function eventInfo(r) {
   }
   const p = r.payload?.event ?? r.payload ?? r;
   const m = r.message ?? p.message ?? p.data?.message ?? p.data?.assistant ?? r.response?.choices?.[0]?.message ?? p;
-  const title = [r.event || r.type, p !== r && p.type, m.role].filter(v => typeof v === 'string').join(' · ');
+  const title = [child || null, r.event || r.type, p !== r && p.type, m.role].filter(v => typeof v === 'string').join(' · ');
   const text = typeof m === 'string' ? m : m.content ?? m.text ?? m.output ?? p.data?.text;
   return {title:title || '事件', text, time:r.timestamp ?? p.time ?? p.time0};
 }
@@ -1140,8 +1331,8 @@ function renderSteps() {
   $('expand').disabled = !body.childElementCount;
   $('expand').textContent = body.querySelector('.step[open]') ? '收起全部' : '展开全部';
   $('thinking').hidden = !hasThought;
-  const target = pgWindow && rows.findIndex(m => m.role === 'assistant' && m.weight !== 0);
-  $('target').hidden = !pgWindow || target < 0 || q || onlyImages || !rows.slice(0,target).some(m => m.weight === 0);
+  const target = pgWindow ? rows.findIndex(m => m.role === 'assistant' && m.weight !== 0) : doc?.target_start_index;
+  $('target').hidden = !Number.isInteger(target) || target < 0 || q || onlyImages || !rows.slice(0,target).some(m => m.role === 'assistant');
   $('target').onclick = () => revealMessage(target);
   $('images').hidden = imageRows === 0;
   $('images').classList.toggle('on',onlyImages);
@@ -1157,12 +1348,298 @@ function renderSteps() {
   }
 }
 
+// 分析只读取当前会话的文件。没有逐段文件时再从汇总 JSONL 取样。
+const readLines = async item => (await item.file.text()).split(/\r?\n/).filter(s => s.trim()).map(s => JSON.parse(s));
+async function compareSegments(panel,r,parts,file) {
+  if (parts.length < 2 || !file) {
+    const roller = r.pg ? r.peer : r;
+    panel.append(el('p','sub',!parts.length && !file && roller?.m.steps ? '此会话没有分段 SFT。' :
+      '无法对比相邻分段。需同时导入同一会话的 Roller 分段和 info.json。'));
+    const reason = roller?.info.runtime?.trajectory_conversion?.error;
+    if (reason) panel.append(el('pre','',reason));
+    // 训练样本校验失败时，原始事件仍可能保留压缩记录。压缩次数不能当成分段数。
+    const raw = roller?.files.find(f => f.format === 3);
+    if (reason && raw) (await readLines(raw)).forEach((e,i) => {
+      if (e.isSidechain || !(['compaction','compacted'].includes(e.type) || e.subtype === 'compact_boundary' || e.event === 'context_compaction')) return;
+      const jump = el('button','jump','压缩事件 '+(i+1)+' ↗');
+      jump.onclick = async () => { await openFile(roller,raw); revealMessage(i); };
+      panel.append(jump);
+    });
+    return;
+  }
+  const select = el('select'), i = r.diffIndex || 1, meta = parts[i], change = meta.window_break || {};
+  select.setAttribute('aria-label','选择相邻的 Roller 分段');
+  parts.forEach((s,j) => {
+    if (j) select.add(new Option('R'+j+' → R'+(j+1)+' · '+segmentReason(s),j,false,j === i));
+  });
+  select.onchange = () => { r.diffIndex = Number(select.value); inspector(); };
+  panel.append(select);
+  const [a,b] = file.parts ? await Promise.all(file.parts.slice(i-1,i+1).map(f => readJSON(f.file))) :
+    (await readLines(file)).slice(i-1,i+1);
+  if (![a,b].every(x => Number.isInteger(x?.target_start_index) && x.messages?.[x.target_start_index]?.role === 'assistant')) {
+    panel.append(el('p','sub','相邻分段缺失或训练起点无效，无法定位历史。'));
+    return;
+  }
+  // 上一段的全部消息可能被下一段重放。只比较下一段训练起点之前的历史，避免把新回复算成改写。
+  const history = b.messages.slice(0,b.target_start_index);
+  panel.append(el('p','sub','R'+i+' 共 '+a.messages.length+' 条消息。R'+(i+1)+' 带入 '+history.length+
+    ' 条历史，新增 '+b.messages.slice(history.length).filter(m => m.role === 'assistant').length+' 条助手回复。'));
+  if (meta.boundary_source === 'native_boundary') {
+    panel.append(el('h3','','框架记录了压缩事件'),el('p','sub','压缩后历史可能重排，不能逐条对应。'));
+    if (meta.boundary_event_id) panel.append(el('pre','',meta.boundary_event_id));
+    const ids = new Set(a.messages.filter(m => m.role === 'tool').map(resultId).filter(Boolean));
+    const kept = new Set(history.filter(m => m.role === 'tool' && ids.has(resultId(m))).map(resultId)).size;
+    if (ids.size) panel.append(el('p','sub','上一段 '+ids.size+' 个工具结果中，有 '+kept+' 个调用 ID 在新历史中再次出现。'));
+    for (const [label,j] of [['查看压缩前的 R'+i,i-1],['查看压缩后的 R'+(i+1),i]]) {
+      const jump = el('button','jump',label+' ↗');
+      jump.onclick = () => openFile(r.pg ? r.peer : r,file,j);
+      panel.append(jump);
+    }
+    return;
+  }
+  const at = change.message_index, old = a.messages[at], next = history[at];
+  if (Number.isInteger(at)) panel.append(el('h3','','历史第 '+(at+1)+' 条 · '+(roles.get(change.role || next?.role) || change.role || '消息')));
+  const diffs = [];
+  if (change.reason === 'tools_changed') diffs.push(['工具定义',a.tools,b.tools]);
+  else if (change.reason === 'assistant_beyond_prefix') diffs.push(['新增历史回复',undefined,next]);
+  else if (change.difference === 'reasoning') diffs.push(['思考内容',old?.reasoning_content,next?.reasoning_content]);
+  else if (change.difference === 'text' && change.role !== 'tool') diffs.push(['正文',old?.content,next?.content]);
+  else if (change.difference === 'tool_calls') {
+    const before = array(old?.tool_calls), after = array(next?.tool_calls);
+    before.forEach((call,j) => {
+      const other = after[j];
+      if (!other || toolName(call) !== toolName(other)) return;
+      let x = tool(call).arguments, y = tool(other).arguments;
+      try { x = JSON.parse(x); y = JSON.parse(y); } catch { return; }
+      if (object(x) && object(y)) for (const key of new Set([...Object.keys(x),...Object.keys(y)])) {
+        if (pretty(x[key]) !== pretty(y[key])) diffs.push([toolName(call)+' · '+key,x[key],y[key]]);
+      }
+    });
+    if (!diffs.length) diffs.push(['工具调用',before,after]);
+  } else if (change.role === 'tool' && resultId(old || {})) {
+    // 断点只标记首处差异，后续同 ID 的工具返回也可能同时被缩短。
+    for (const m of a.messages.slice(at)) {
+      if (m.role !== 'tool' || !resultId(m)) continue;
+      const n = history.find(v => v.role === 'tool' && resultId(v) === resultId(m));
+      if (n && pretty(m.content) !== pretty(n.content)) diffs.push([resultId(m),m.content,n.content]);
+    }
+  }
+  if (!diffs.length) diffs.push(['消息',old,next]);
+  for (const [label,x,y] of diffs) {
+    const left = pretty(x) ?? '', right = pretty(y) ?? '';
+    let start = 0, end = 0;
+    while (start < left.length && left[start] === right[start]) start++;
+    while (end < Math.min(left.length,right.length)-start && left.at(-1-end) === right.at(-1-end)) end++;
+    panel.append(el('h3','',label));
+    for (const [v,text,j,cls] of [[x,left,i,'before'],[y,right,i+1,'after']]) {
+      const changed = text.slice(start,text.length-end);
+      panel.append(el('p','sub','R'+j+' · '+(v === undefined ? '此位置无记录' : text.length+' 字符')),
+        el('pre','delta '+cls,(start>90 ? '…' : '')+text.slice(Math.max(0,start-90),start),
+          el('mark','',changed.length>600 ? changed.slice(0,300)+' … '+changed.slice(-300) : changed),
+          text.slice(text.length-end,text.length-end+90)+(end>90 ? '…' : '')));
+    }
+  }
+  panel.append(fold('切分依据',el('pre','',pretty(change))));
+}
+
+async function assistantTree(panel,roller,actf,steps,raw,events,spawn) {
+  const local = !actf && !spawn;
+  if (spawn) {
+    panel.append(el('h3','','父会话'),el('pre','',spawn.parent_thread_id),
+      el('div','branch','子助手 · '+(spawn.agent_nickname || roller.harness),el('p','sub','当前文件仅记录该子会话，无法还原父会话全程。')));
+  } else panel.append(el('h3','',local ? '当前文件 · 仅核对已显示的消息' : '当前会话 · ACTF '+steps.length+' 步'));
+  // 先按调用 ID 找委派返回。Claude Code 用 agentId，TaiChu 用父子会话 ID，不按时间或提示词猜测。
+  const list = local ? rows : steps;
+  // 子会话单独落盘时，按明确的会话 ID 或 OpenClaw 的 sessionKey 关联。跳转保留文件中的原始行号。
+  const sub = roller?.files.find(f => f.format === 5);
+  const children = new Map();
+  if (sub) {
+    const parent = events.find(e => e.type === 'session_meta')?.payload?.id || events.find(e => e.type === 'session')?.id;
+    const records = source === sub ? rows : await readLines(sub);
+    records.forEach((e,j) => {
+      if (!e.session_id || !e.parent_session_id || !object(e.record) || (parent && e.parent_session_id !== parent)) return;
+      const key = e.session_key || e.session_id;
+      if (!children.has(key)) children.set(key,el('div','branch'));
+      const link = el('button','jump','事件 '+(j+1)+' · '+eventInfo(e.record).title+' ↗');
+      link.onclick = async () => { await openFile(roller,sub); if (source === sub) revealMessage(j); };
+      children.get(key).append(link);
+    });
+  }
+  const results = local ? list.filter(m => m.role === 'tool') : list.flatMap(s => array(s.observation));
+  const response = result => {
+    const value = Array.isArray(result?.content) ? result.content[0]?.text : result?.content;
+    if (typeof value === 'string' && value.trimStart().startsWith('{')) {
+      try { return JSON.parse(value); } catch { /* 非结构化返回仍可查看原文。 */ }
+    }
+  };
+  let count = 0;
+  for (const [i,s] of list.entries()) {
+    const calls = local ? s.role === 'assistant' && s.tool_calls : s.assistant_content?.tool_calls;
+    for (const c of array(calls)) {
+      if (!/^(Agent|Task|spawn_agent|sessions_spawn|delegate_task|run_subagent)$/i.test(toolName(c).split('.').at(-1))) continue;
+      count++;
+      const result = c.id && results.find(m => resultId(m) === c.id);
+      const record = c.id && events.find(e => e.toolUseResult && array(e.message?.content).some(p => p.tool_use_id === c.id))?.toolUseResult;
+      const done = c.id && events.find(e => e.event === 'subagent_completed' && e.payload?.tool_call_id === c.id)?.payload;
+      const data = record || response(result);
+      const id = done?.child_session_id || data?.agentId || data?.agent_id || data?.childSessionKey || data?.delegation_id;
+      // Codex 的 spawn_agent 只返回编号，完成结果在后续 wait_agent 的同一编号下。
+      const waited = data?.agent_id && results.filter(m => m.toolName === 'wait_agent')
+        .map(m => response(m)?.status?.[id]).findLast(Boolean);
+      // OpenClaw 接收任务和回传结果是两个事件。只有来源会话明确匹配才展示回传。
+      const announce = data?.childSessionKey ? events.findIndex(e => e.message?.provenance?.sourceTool === 'subagent_announce' &&
+        e.message.provenance.sourceSessionKey === id) : -1;
+      const jump = el('button','jump',(local ? '消息 '+(i+1) : '第 '+(s.step_id ?? i+1)+' 步')+' · '+toolName(c)+' ↗');
+      jump.onclick = async () => {
+        if (!local) await openFile(roller,actf);
+        else { $('query').value = ''; $('images').setAttribute('aria-pressed','false'); renderSteps(); }
+        revealMessage(i);
+      };
+      const branch = el('div','branch',jump);
+      const status = result && isError(result) ? '工具报错' : done || waited?.completed != null ? 'completed' :
+        announce >= 0 ? '已回传' : str(data?.status) || (result ? '有工具返回' : '未找到返回');
+      branch.append(pill(({completed:'已完成',dispatched:'已派发',accepted:'已接收'})[status] || status,status === 'completed' ? 'ok' : 'note'));
+      const role = done?.agent_profile || record?.agentType || data?.nickname || data?.taskName;
+      if (role) branch.append(pill(role));
+      if (Number.isInteger(record?.totalToolUseCount)) branch.append(pill(record.totalToolUseCount+' 次工具调用'));
+      if (id) branch.append(el('pre','',String(id)));
+      if (tool(c).arguments != null) branch.append(fold('委派内容',content(tool(c).arguments)));
+      if (result) branch.append(fold('返回结果',content(result.content)));
+      if (waited) branch.append(fold('等待结果 · wait_agent',content(waited)));
+      if (announce >= 0) {
+        const link = el('button','jump','回传事件 '+(announce+1)+' ↗');
+        link.onclick = async () => { await openFile(roller,raw); revealMessage(announce); };
+        branch.append(link);
+      }
+      const child = children.get(id) || el('div','branch');
+      children.delete(id);
+      events.forEach((e,j) => {
+        if (!id || !(done ? e.session_id === id && e.parent_session_id === done.parent_session_id : e.isSidechain && e.agentId === id)) return;
+        const block = array(e.message?.content)[0];
+        const label = e.payload?.record?.event || e.event || block?.name || ({thinking:'思考',tool_result:'工具结果',text:'回复'})[block?.type] || roles.get(e.message?.role) || e.type;
+        const event = el('button','jump','事件 '+(j+1)+' · '+label+' ↗');
+        event.onclick = async () => { await openFile(roller,raw); revealMessage(j); };
+        child.append(event);
+      });
+      branch.append(child.childElementCount ? fold('子助手原始事件 · '+child.childElementCount,child,'',true) :
+        el('p','sub',children.size && roller.harness === 'hermes' ? '子会话列在下方，无法对应到具体委派。' : '未匹配到独立的子助手事件，无法展开内部步骤。'));
+      panel.append(branch);
+    }
+  }
+  // Hermes 只记录父会话 ID，不能按先后顺序把子会话挂到某次调用上。
+  for (const [id,child] of children) {
+    panel.append(el('div','branch',el('pre','',id),el('p','sub','已确认父会话，未匹配到具体委派。'),
+      fold('子助手原始事件 · '+child.childElementCount,child,'',true)));
+  }
+  if (!count && !children.size) panel.append(el('p','sub',!actf && !list.some(m => m.role === 'assistant') ?
+    '缺少可核对的助手消息。' : '在上述范围内未找到委派调用。'));
+}
+
+async function inspectTrace(panel,r,view) {
+  const roller = r.pg ? r.peer : r, pg = r.pg ? r : r.peer;
+  const parts = array(roller?.info.trajectory?.sft_segments);
+  const file = roller?.files.find(f => f.format === 4);
+  if (view === 'diff') return compareSegments(panel,r,parts,file);
+  const actf = roller?.files.find(f => f.format === 0);
+  const raw = roller?.files.find(f => f.format === 3);
+  const steps = actf ? array((source === actf ? doc : await readJSON(actf.file))?.steps) : [];
+  const events = raw && (view === 'agents' || roller.harness === 'codex' || !actf) ?
+    (source === raw ? rows : await readLines(raw)) : [];
+  const spawn = events.find(e => e.type === 'session_meta')?.payload?.source?.subagent?.thread_spawn;
+  if (view === 'agents') return assistantTree(panel,roller,actf,steps,raw,events,spawn);
+
+  const check = (title,text,state='note') => panel.append(el('div','check',title,pill(text,state)));
+  panel.append(el('p','sub','只核对已导入的会话。评分反映任务完成度，不能证明轨迹完整。'));
+  if (spawn) check('会话范围','仅子会话 · 未核对父会话');
+  if (roller?.readError || pg?.readError) check('文件读取',roller?.readError || pg.readError,'error');
+  if (roller && !raw) check('原始事件','未导入 trace.jsonl');
+  if (!steps.length) {
+    check('ACTF',actf ? '没有步骤' : '未导入');
+    const reason = events.at(-1)?.payload?.event?.data?.reason;
+    if (reason?.kind === 'error') check('原始轨迹结束原因',reason.error?.code || reason.error?.message || '执行错误','error');
+  }
+  else {
+    const ordered = steps.every((s,i) => s.step_id === i+1);
+    check('ACTF',steps.length+' 步'+(ordered ? '' : ' · 请核对步骤编号'),ordered ? 'ok' : 'note');
+    const cut = steps.filter(s => ['length','max_tokens'].includes(s.metric?.stop_reason));
+    if (cut.length) check('回复达到长度上限','第 '+cut.map(s => s.step_id).join('、')+' 步');
+    const failed = steps.filter(s => ['error','aborted'].includes(s.metric?.stop_reason));
+    if (failed.length) check('回复出错或中止','第 '+failed.map(s => s.step_id).join('、')+' 步','error');
+    const ids = steps.map(s => array(s.assistant_content?.tool_calls).map(c => c.id));
+    const sent = ids.flat(), returned = steps.flatMap(s => array(s.observation).map(resultId));
+    const sentIds = new Set(sent), resultIds = new Set(returned);
+    const missing = sent.filter(id => !id || !resultIds.has(id)).length;
+    const extra = returned.filter(id => !id || !sentIds.has(id)).length;
+    const repeated = sent.length-sentIds.size + returned.length-resultIds.size;
+    if (missing || extra || repeated) check('调用 ID','未匹配 '+missing+' · 多余返回 '+extra+' · 重复 '+repeated,'error');
+    else check('工具调用与返回',sent.length ? sent.length+' / '+sent.length+' 匹配' : '无工具调用','ok');
+
+    const single = roller.files.find(f => f.format === 1);
+    const set = roller.files.find(f => f.format === 2);
+    if (file && set?.file.size === 0) check('sft.jsonl','普通样本为空 · 已分段','blue');
+    if (parts.length && !file?.parts) check('独立分段文件',file ? '未齐 · 按汇总核对' : '未齐');
+    if (roller.info.trajectory?.sft && !single) check('trace_SFT.json','未导入');
+    if (!file && !single && !set?.file.size) {
+      check('SFT','没有可读样本');
+      const reason = roller.info.runtime?.trajectory_conversion?.error || roller.m.reason;
+      if (reason) panel.append(el('pre','',pretty(reason)));
+    } else {
+      // 只计训练起点后的新回复。按步骤核对调用 ID，纯文本回复核对正文，不因历史重放误报重复。
+      const data = file?.parts ? [] : file ? await readLines(file) : single ? [await readJSON(single.file)] : await readLines(set);
+      const total = file?.parts?.length ?? data.length;
+      let count = 0, invalid = 0, mismatch = 0;
+      for (let i=0; i<total; i++) {
+        const sample = file?.parts ? await readJSON(file.parts[i].file) : data[i];
+        const start = file ? sample.target_start_index : 0;
+        if (!Array.isArray(sample.messages) || (file && (!Number.isInteger(start) || sample.messages[start]?.role !== 'assistant'))) {
+          invalid++;
+          continue;
+        }
+        for (const m of sample.messages.slice(start)) {
+          if (m.role !== 'assistant') continue;
+          const calls = array(m.tool_calls).map(c => c.id);
+          if (pretty(calls) !== pretty(ids[count]) || (!calls.length && pretty(m.content) !== pretty(steps[count]?.assistant_content?.content))) mismatch++;
+          count++;
+        }
+      }
+      if (file) check('分段与训练起点',invalid ? invalid+' 个无效起点' : total+' / '+(parts.length || '未知')+' 段',
+        !parts.length ? 'note' : invalid || total !== parts.length ? 'error' : 'ok');
+      check('SFT 新回复 / ACTF',count+' / '+steps.length+(mismatch ? ' · '+mismatch+' 处不一致' : ''),
+        invalid || count !== steps.length || mismatch ? 'error' : 'ok');
+    }
+  }
+  const windows = pg?.pg || [], total = windows[0]?.total;
+  if (windows.length) {
+    const complete = total === windows.length && windows.every((w,i) => w.index === i+1 && w.total === total);
+    check('PanguML 窗口',windows.length+' / '+(total ?? '未知')+(complete ? ' 连续' : ' · 请核对编号'),complete ? 'ok' : 'note');
+    const truncated = windows.filter(w => w.track === 'truncated').length;
+    if (truncated) check('PanguML 截断分类',truncated+' 个窗口');
+    const pairs = windows.filter(w => w.entries.some(e => e.item.evaluated) && w.entries.some(e => !e.item.evaluated)).length;
+    check('原版与评价版配对',pairs+' / '+windows.length,pairs === windows.length ? 'ok' : 'note');
+  } else check('PanguML','没有匹配的窗口');
+  if (pg?.pgStats?.summary?.conversion_errors) {
+    check('目录转换错误',pg.pgStats.summary.conversion_errors,'error');
+    if (pg.pgStats.errors) panel.append(fold('转换错误详情',el('pre','',pretty(pg.pgStats.errors))));
+  }
+  const scores = new Set([roller?.score,...windows.map(w => w.score)].filter(Number.isFinite));
+  check('有效评分',!scores.size ? '未提供' : scores.size > 1 ? '不一致 · '+[...scores].join(' / ') :
+    [...scores][0]+(Number.isFinite(roller?.score) && Number.isFinite(pg?.score) ? ' · 两种格式一致' : ' · 单一来源'),
+    scores.size > 1 ? 'error' : scores.size ? 'ok' : 'note');
+}
+
 function inspector() {
   if (!current) return;
   const side = $('side'), r = current, info = r.info, usage = info.usage || {};
   side.replaceChildren();
   side.scrollTop = 0;
   for (const b of document.querySelectorAll('[data-tab]')) b.classList.toggle('on',b.dataset.tab === tab);
+  if (['diff','agents','checks'].includes(tab)) {
+    // 切换会话后旧面板会被移除，慢文件读完也不会覆盖当前结果。
+    const panel = el('div');
+    side.append(panel);
+    inspectTrace(panel,r,tab).catch(() => panel.append(el('p','sub','文件无法读取或结构不完整，未能完成核对。')));
+    return;
+  }
   if (tab === 'json') {
     const data = doc ?? r.pgStats ?? (kind === 'missing' ? info : []);
     side.append(el('pre','',pretty(data)));
@@ -1194,7 +1671,8 @@ function inspector() {
     '生成日期':meta?.response_generate_time,'会话 ID':meta?.session_id,'记录 UUID':unique?.uuid
   } : {'任务':r.task || r.name,'模型':r.model || '未提供',[r.imported ? '导入状态' : '状态']:r.status || '未提供',
     '评测集':r.bench?.bench,'分类':r.bench?.category,'评分':r.score ?? r.scoreSource ?? '未提供','框架':r.harness || '未提供',
-    '评分来源':r.scoreSource,'轨迹等级':r.hive.task_level,'首次评审完成度':r.hive.best_completion,
+    '评分来源':r.scoreSource,'轨迹等级':info.sample_count > 1 ? null : r.hive.task_level,
+    '首次评审完成度':info.sample_count > 1 || r.queries ? null : r.hive.best_completion,
     '请求次数':usage.request_count,'尝试次数':info.attempts?.length || undefined,
     '总 token':number(r.tokens ?? m.tokens),'输入 token':usage.input_tokens ?? m.input,'输出 token':usage.output_tokens ?? m.output,
     '缓存读取':usage.cache_read_tokens ?? m.cache,'缓存写入':usage.cache_write_tokens ?? m.write,

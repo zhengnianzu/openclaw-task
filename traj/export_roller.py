@@ -13,18 +13,19 @@ import sqlite3
 import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import zstandard
 
 from .claude_code import combine_session_files, convert_claude_code_trace, extract_anthropic_wire_context
-from .codex import convert_codex_trace, tool_snapshot
+from .codex import _content_text, convert_codex_trace, tool_snapshot
 from .deepseek import deepseek_events_to_actf
 from .hermes import hermes_events_to_actf
-from .openclaw import extract_wire_tools, openclaw_events_to_actf, tool_result
+from .openclaw import _assistant_parts, _text, extract_wire_tools, openclaw_events_to_actf, tool_result
 from .pi import convert_pi_session_trace, read_pi_session, verify_pi_session_sft
-from .sft import SFTConversionError, actf_to_sft, build_segments
+from .sft import INCOMPLETE_STOPS, SFTConversionError, actf_to_sft, build_segments
 from .storage import atomic_write_json, read_jsonl, safe_component, write_jsonl
 
 
@@ -471,6 +472,14 @@ def _dsh(task: Path, path: Path):
         return deepseek_events_to_actf(events), model, reason, events
     except ValueError as exc:
         # Roller 拒绝历史替换等事件。保留原始语义，不跳过事件强行拼接。
+        for entry in reversed(events):
+            event = entry.get("payload", {}).get("event", {})
+            if event.get("type") == "turn/end":
+                end = event["data"].get("reason") or {}
+                error = end.get("error")
+                if end.get("kind") == "error" and isinstance(error, dict) and error.get("code"):
+                    return None, model, f"{error['code']}：{exc}", events
+                break
         return None, model, str(exc), events
 
 
@@ -565,29 +574,85 @@ def _convert(task: Path, kind: str, path: Path, sid: str, tmp: Path, captured: l
     # Codex 的工具定义属于每一次 Responses 请求，包括没有工具调用的最后一轮。
     rows = read_jsonl(path)
     session_id = rows[0]["payload"]["id"]
+    boundaries = [r["payload"] for r in rows if r["type"] == "compacted"]
+    pending = iter(boundaries)
+    compact = next(pending, None)
+    boundary = None
     snapshots = []
     for row in _proxy_rows(task):
-        if not session_id or not row["path"].endswith("/responses") or row["req"].get("prompt_cache_key") != session_id:
+        if not session_id or not row["path"].split("?")[0].endswith("/responses"):
+            continue
+        # Codex 的父子请求共用 prompt_cache_key，只有 thread-id 能分开。旧版未记录时沿用原匹配。
+        headers = {k.lower(): v for k, v in (row.get("headers") or {}).items()}
+        if (headers.get("thread-id") or row["req"].get("prompt_cache_key")) != session_id:
             continue
         res = row["res"]
-        if not (any(c.get("type") == "response.completed" for c in res.get("chunks") or [])
-                or (res.get("json") or {}).get("status") == "completed"):
+        completed = next((c for c in res.get("chunks") or [] if c.get("type") == "response.completed"), None)
+        response = (completed or {}).get("response") or res.get("json") or {}
+        if not completed and response.get("status") != "completed":
             continue
+        if boundaries:
+            # 用原生压缩事件核对摘要回复，不能把无工具的普通回答一并过滤。
+            output = response.get("output") or []
+            text = _content_text(output[-1].get("content")) if output else ""
+            if (compact and text and not row["req"].get("tools")
+                    and (compact.get("message") or "").endswith(text)):
+                boundary = compact.get("window_id")
+                if boundary:
+                    compact = next(pending, None)
+                continue
+            captured.append((row.get("id"), output, boundary))
+            boundary = None
         snapshots.append({"seq": len(snapshots) + 1, "snapshot": tool_snapshot(row["req"])})
     events = [r["payload"].get("type") for r in rows if r["type"] == "event_msg"]
     actf = convert_codex_trace(rows, snapshots)
     model = next((r["payload"]["model"] for r in rows if r["type"] == "turn_context"
                   and r["payload"].get("model")), "unknown")
     reason = None
-    if any(r.get("type") == "compacted" for r in rows):
+    if boundaries:
         reason = "上下文已压缩"
-    elif "turn_aborted" in events:
+        if (compact or boundary or len(captured) != len(actf["steps"])
+                or actf["tools_capture"]["status"] not in {"captured", "changed"}):
+            reason = "压缩会话的模型请求或工具定义无法完整核对"
+    if "turn_aborted" in events:
         reason = "会话中断"
     return actf, model, reason, path
 
 
 def _segment_calls(task, trace, steps, kind):
     """按主会话响应 ID 读取真实请求。流式处理，避免同时载入所有带图片的请求。"""
+    if kind == "taichu":
+        # 即使没有 context_compaction，TaiChu 也可能把旧工具结果改成节选。
+        # 逐次使用账本中的真实输入，按 attempt_id 配对，检查点不算新回复。
+        request = boundary = None
+        with trace.open("rb") as stream:
+            for event in map(json.loads, (line for line in stream if line.strip())):
+                data = event["payload"]
+                if event["event"] == "context_compaction":
+                    boundary = event.get("entryId")
+                elif event["event"] == "model_input":
+                    request = data
+                elif event["event"] == "model_output":
+                    if not request or not data.get("attempt_id") or data["attempt_id"] != request.get("attempt_id"):
+                        raise SFTConversionError("TaiChu 请求和回复无法配对")
+                    # ACTF 已跳过空的失败尝试。只跳过同一 attempt_id 的空错误，压缩边界留给重试。
+                    if data["assistant"].get("stop_reason") == "error" and not data["assistant"].get("content"):
+                        request = None
+                        continue
+                    messages = [{"role": "system", "content": request["system_prompt"]}]
+                    for msg in request["messages"]:
+                        if msg["role"] == "toolResult":
+                            msg = dict(msg, role="tool")
+                        elif msg["role"] == "assistant":
+                            text, thinking, calls = _assistant_parts(msg["content"])
+                            msg = dict(msg, content=text, reasoning_content=thinking, tool_calls=calls)
+                        messages.append(msg)
+                    text, thinking, calls = _assistant_parts(data["assistant"]["content"])
+                    reply = dict(role="assistant", content=text, reasoning_content=thinking, tool_calls=calls)
+                    tools = [{"type": "function", "function": t} for t in request["tools"]]
+                    yield data["attempt_id"], dict(messages=messages, tools=tools), reply, False, boundary
+                    request = boundary = None
+        return
     ids = []
     if kind == "claude-code":
         if any(s["extra"].get("is_sidechain") or s["extra"].get("model") == "<synthetic>" for s in steps):
@@ -659,9 +724,10 @@ def _segment_calls(task, trace, steps, kind):
                 if raw:
                     blocks[index]["input"] = json.loads(raw)
             reply["content"] = [blocks[j] for j in sorted(blocks)]
-        if (reply.get("id") != ids[i]
-                or reply.get("stop_reason") not in {"end_turn", "tool_use", "stop_sequence"}):
-            raise SFTConversionError(f"第 {i+1} 步 Anthropic 响应顺序或结束状态异常")
+        if reply.get("id") != ids[i]:
+            raise SFTConversionError(f"第 {i+1} 步 Anthropic 响应 ID 不匹配")
+        if reply.get("stop_reason") not in {"end_turn", "tool_use", "stop_sequence"}:
+            raise SFTConversionError(f"第 {i+1} 步 Anthropic 响应未正常结束（{reply.get('stop_reason')}）")
         # Claude Code 落盘时会省略切换到当前目录的 cd。只有原始命令与落盘命令能精确互证时
         # 才恢复模型实际输出的参数；原始 trace.jsonl 不变，其他差异仍交给分段校验拒绝。
         directory = cwd.get(ids[i])
@@ -679,8 +745,16 @@ def _segment_calls(task, trace, steps, kind):
         yield row["id"], row["req"], reply, True, boundaries.get(ids[i])
 
 
-def _sessions(stats: dict):
-    """只读取任务统计选中的主轨迹。OpenClaw 的一个 SQLite 文件可包含多个会话。"""
+def _sessions(stats: dict, task: Path, codex_children=None):
+    """统计只选一条轨迹。多问题任务按本次执行记录补齐同一主助手的会话。"""
+    kind = stats["harness"]
+    runs = {}
+    for file in (task / "logs/trajectories").glob("*/*.json"):
+        try:
+            record = json.loads(file.read_bytes())
+            runs[file.stem + "_" + file.parent.name] = (record["agent_name"], record["query"].strip())
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            continue
     for agent in stats["agents"]:
         if not agent["trajectory"]:
             continue
@@ -689,11 +763,140 @@ def _sessions(stats: dict):
             with _open_db(path) as db:
                 for sid, in db.execute("SELECT DISTINCT session_id FROM transcript_events ORDER BY session_id"):
                     yield path, sid
-        elif stats["harness"] == "pi":
-            with path.open("rb") as stream:
-                yield path, json.loads(stream.readline())["id"]
-        else:
-            yield path, ""
+            continue
+        queries = {key: text for key, (name, text) in runs.items() if name == agent.get("agent") and text}
+        paths = {path}
+        # Codex、DSH 的工作目录带有会话名和 run_id；其余框架用首条用户输入核对归属。
+        if kind == "codex":
+            # 子线程与父线程共用 cwd，统计选中的最新文件可能是子线程。沿明确的父 ID 回溯，
+            # 缺少父文件或 ID 冲突时不能把子线程当作主会话，也不能按时间另猜一个。
+            sessions = next((p for p in path.parents if p.name == "sessions"), path.parent)
+            threads, parents = {}, {}
+            paths.clear()
+            for p in sessions.rglob("rollout-*.jsonl"):
+                if p.is_symlink():
+                    continue
+                try:
+                    with p.open("rb") as stream:
+                        meta = json.loads(stream.readline())["payload"]
+                    tid = meta["id"]
+                    source = meta.get("source")
+                    child = source.get("subagent") if isinstance(source, dict) else None
+                    spawn = child.get("thread_spawn") if isinstance(child, dict) else None
+                    parent = meta.get("parent_thread_id") or (spawn or {}).get("parent_thread_id")
+                    if child is not None or parent:
+                        parents[p] = parent
+                    elif len(queries) > 1 and Path(meta["cwd"]).name in queries:
+                        paths.add(p)
+                    threads[tid] = None if tid in threads else p
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+            if codex_children is not None:
+                for child_path, parent in parents.items():
+                    if parent and threads.get(parent):
+                        codex_children.setdefault(threads[parent], set()).add((child_path, parent))
+            seen = set()
+            while path in parents and path not in seen:
+                seen.add(path)
+                path = threads.get(parents[path])
+            if path and path not in seen:
+                paths.add(path)
+            else:
+                print("[roller] Codex 无法唯一定位父会话，跳过该子线程", file=sys.stderr)
+        elif len(queries) > 1 and kind == "dsh":
+            if len(path.parents) > 3 and path.parents[2].name in queries:
+                paths.update(p for p in path.parents[3].glob("*/*/*/session.jsonl.zstd")
+                             if p.parents[2].name in queries and not p.is_symlink())
+        elif len(queries) > 1:
+            if kind == "taichu" and path.parent.name == "session-transcripts":
+                candidates = path.parents[3].glob("*_workspace/.taichu/session-transcripts/*.jsonl")
+            else:
+                candidates = path.parent.glob("session_*.json" if kind == "hermes" else "*.jsonl")
+            for p in candidates:
+                if p in paths or p.is_symlink() or p.name.endswith((".trajectory.jsonl", ".calls.jsonl")):
+                    continue
+                try:
+                    with p.open("rb") as stream:
+                        events = json.load(stream)["messages"] if kind == "hermes" else (
+                            json.loads(line) for line in stream if line.strip())
+                        for event in events:
+                            if event.get("isSidechain"):
+                                break
+                            msg = event.get("message") or event.get("payload") or event
+                            if isinstance(msg, dict) and msg.get("role") == "user":
+                                if _text(msg.get("content")).strip() in queries.values():
+                                    paths.add(p)
+                                break
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue  # 相邻文件可能未写完，不能影响已有主会话。
+        for candidate in sorted(paths):
+            sid = ""
+            if kind == "pi":
+                with candidate.open("rb") as stream:
+                    sid = json.loads(stream.readline())["id"]
+            elif kind == "dsh" and len(paths) > 1:
+                # 不同会话的文件名都叫 session.jsonl.zstd，不能用文件名区分样本目录。
+                sid = candidate.parent.name
+            yield candidate, sid
+
+
+def _subagent_events(kind, path, steps, codex_children):
+    """只导出能核实归属的子会话，原生记录单独保存，不参与主助手的 SFT 和评分。"""
+    if kind == "codex":
+        for child, parent in sorted(codex_children.get(path, ())):
+            events = read_jsonl(child)
+            for event in events:
+                yield {"parent_session_id": parent, "session_id": events[0]["payload"]["id"], "record": event}
+    elif kind == "openclaw" and path.suffix == ".jsonl":
+        # 主会话的委派结果只有 childSessionKey，子会话的运行日志才把这个 key 映射到文件 ID。
+        keys = set()
+        for step in steps:
+            for result in step.get("observation", []):
+                if result.get("toolName") != "sessions_spawn":
+                    continue
+                try:
+                    data = json.loads(_text(result.get("content")))
+                except ValueError:
+                    continue
+                if isinstance(data, dict) and data.get("childSessionKey"):
+                    keys.add(data["childSessionKey"])
+        if not keys:
+            return
+        for sidecar in sorted(path.parent.glob("*.trajectory.jsonl")):
+            child = sidecar.with_name(sidecar.name.removesuffix(".trajectory.jsonl") + ".jsonl")
+            if child == path or child.is_symlink() or sidecar.is_symlink() or not child.is_file():
+                continue
+            try:
+                with sidecar.open("rb") as stream:
+                    header = json.loads(stream.readline())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(header, dict) or header.get("sessionKey") not in keys or header.get("sessionId") != child.stem:
+                continue
+            for event in read_jsonl(child):
+                yield {"parent_session_id": path.stem, "session_id": child.stem,
+                       "session_key": header["sessionKey"], "record": event}
+    elif kind == "hermes":
+        db_path = path.parents[1] / "state.db"
+        if not db_path.is_file():
+            return
+        with _open_db(db_path) as db:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
+            if not {"id", "source", "parent_session_id"} <= columns:
+                return
+            # 数据库只证明父子关系。并行派发时不能靠时间推断每条 delegate_task 的归属。
+            parent = json.loads(path.read_bytes())["session_id"]
+            db.row_factory = sqlite3.Row
+            for row in db.execute("SELECT m.* FROM messages m JOIN sessions s ON m.session_id=s.id "
+                                  "WHERE s.source='subagent' AND s.parent_session_id=? ORDER BY m.id", (parent,)):
+                msg = {k: row[k] for k in ("role", "content", "tool_call_id", "tool_calls", "tool_name",
+                       "reasoning", "reasoning_content", "finish_reason") if k in row.keys() and row[k] is not None}
+                if msg.get("tool_calls"):
+                    msg["tool_calls"] = json.loads(msg["tool_calls"])
+                event = {"type": "message", "message": msg}
+                if "timestamp" in row.keys() and row["timestamp"] is not None:
+                    event["timestamp"] = datetime.fromtimestamp(row["timestamp"], timezone.utc).isoformat()
+                yield {"parent_session_id": parent, "session_id": row["session_id"], "record": event}
 
 
 def _sample_usage(kind: str, steps: list, sample: Path, sid: str) -> dict:
@@ -732,7 +935,8 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
     kind = stats["harness"]
     if kind == "openclaw-tui":
         kind = "openclaw"
-    paths = list(_sessions(stats))
+    codex_children = {}
+    paths = list(dict.fromkeys(_sessions(stats, task, codex_children)))
     if not paths:
         print(f"[roller] {kind} 未找到主会话，跳过转换")
         return
@@ -764,12 +968,17 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
             windows = []
             if reason in (None, "上下文已压缩") and steps and (
                 steps[-1]["assistant_content"].get("tool_calls")
-                or steps[-1]["metric"].get("stop_reason") in {"error", "aborted", "length", "max_tokens"}
+                or steps[-1]["metric"].get("stop_reason") in INCOMPLETE_STOPS
             ):
                 reason = "会话未正常收尾"
             try:
-                if reason == "上下文已压缩" and kind in {"claude-code", "openclaw", "dsh"}:
+                if kind == "taichu" or (reason == "上下文已压缩" and kind in {"claude-code", "openclaw", "dsh"}):
                     captured = _segment_calls(task, sample / "trace.jsonl", steps, kind)
+                elif kind == "codex" and captured:
+                    # 长会话的每次请求都带着旧上下文，只缓存响应，按请求 ID 逐条读取输入。
+                    replies = {rid: (reply, boundary) for rid, reply, boundary in captured}
+                    captured = ((rid, row["req"], replies[rid][0], False, replies[rid][1])
+                                for row in _proxy_rows(task) if (rid := row.get("id")) in replies)
                 if captured and reason in (None, "上下文已压缩"):
                     windows = build_segments(steps, captured)
                     if len(windows) == 1 and not reason:
@@ -829,8 +1038,12 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
         try:
             info["usage"] = _sample_usage(kind, steps, sample, sid)
             atomic_write_json(sample / "info.json", info)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f"[roller] {path} 写入样本信息失败：{exc}", file=sys.stderr)
+            children = _subagent_events(kind, path, steps, codex_children)
+            first = next(children, None)
+            if first:
+                write_jsonl(sample / "subagents.jsonl", chain((first,), children))
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            print(f"[roller] {path} 写入样本附加信息失败：{exc}", file=sys.stderr)
     if written:
         # Hive 仍从 logs/ 读取原件。另存同一份统计，单独下载 roller/ 时也能查看。
         try:

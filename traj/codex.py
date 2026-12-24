@@ -344,18 +344,6 @@ def session_tools(events: Iterable[Mapping[str, Any]]) -> tuple[list[Any], str] 
 
 def convert_codex_trace(events: list[dict[str, Any]], requests: list[dict[str, Any]]) -> dict[str, Any]:
     """以 token_count 结束一轮。工具结果可能晚于该事件，最后按 call_id 回填。"""
-    saved = session_tools(events) if not requests else None
-    if saved is not None:
-        tools, status = saved
-        capture = {"source": "session", "status": status}
-    else:
-        expected = sum(
-            event["type"] == "event_msg" and event["payload"].get("type") == "token_count"
-            for event in events
-        )
-        capture = _tool_capture(requests, expected)
-        tools = requests[0]["snapshot"].get("tools", []) if capture["status"] == "captured" else None
-
     pending_user: str | list[Any] = ""
     pending_user_time: str | None = None
     pending_reasoning: list[str] = []
@@ -528,6 +516,17 @@ def convert_codex_trace(events: list[dict[str, Any]], requests: list[dict[str, A
     if current is not None:
         current["finished_at"] = last_time or current["finished_at"]
 
+    saved = session_tools(events) if not requests else None
+    if saved is not None:
+        tools, status = saved
+        capture = {"source": "session", "status": status}
+    else:
+        # 压缩时会重复发送累计 token_count。摘要和空计数都不对应任务回复。
+        expected = len(groups) if any(e["type"] == "compacted" for e in events) else sum(
+            e["type"] == "event_msg" and e["payload"].get("type") == "token_count" for e in events
+        )
+        capture = _tool_capture(requests, expected)
+        tools = requests[0]["snapshot"].get("tools", []) if capture["status"] == "captured" else None
     steps: list[dict[str, Any]] = []
     for raw_group in groups:
         calls: list[dict[str, Any]] = []

@@ -1,17 +1,36 @@
-# 导出 Roller 格式的任务轨迹
+# 在 Hive 中查看 Roller 轨迹
 
-任务结束后，沙箱会自动把模型的对话、工具调用和执行结果整理成 Roller 格式。打开 Hive 的「沙箱交付物」，进入 `logs/roller/` 就能查看结果。原有的会话文件和日志照常保留，无需单独运行转换脚本。
+任务结束时，沙箱自动转换轨迹，原有日志和会话文件照常保留。在 Hive 的「沙箱交付物」下载 `logs/`，就能同时查看 `roller/` 和 [`panguml/`](panguml/README.md)。点击下载只会取回已有文件。
+
+## 用查看器读一遍任务
+
+1. 解压交付物，用浏览器打开本地的 [viewer.html](viewer.html)，点 **打开文件夹**，选 `logs/`。只看 Roller 也可直接选 `roller/`。查看器在本机读取，不上传文件。
+2. 在左侧选任务和会话，中间点 **ACTF** 看完整步骤。鼠标停在文件标签或分段上可看说明。点 **只看含图记录** 查图片，输入工具调用 ID 可定位调用和返回。
+3. 点上排 **R** 看 Roller 分段，下排 **P** 看 PanguML 窗口。点 **ACTF 全程** 回到主线。两排能对齐时，选中一段会同时标出另一排对应的范围。
+
+| 想确认什么 | 在右侧「执行详情」里看 |
+|---|---|
+| 哪一轮有评分？ | **概览** → 展开任务评审，查完成度和判据。`ok` 只表示轨迹导入成功 |
+| 为什么从这里切开？ | **分段差异** → 选择相邻两段，比较工具参数、历史正文或压缩前后的记录 |
+| 子助手真的执行了吗？ | **子助手树** → 查委派、回传和子会话，点事件跳到原文 |
+| 数据有没有缺失？ | **完整性检查** → 核对工具 ID、训练目标数、截断步骤、窗口编号和评分 |
+
+同时查看多个任务时，给每份交付物保留独立的父目录，例如 `4254/logs/` 和 `4256/logs/`，再导入它们的上级目录。这样即使任务名相同也能分开。
 
 ## 先看哪个文件？
 
-想看模型怎么一步步完成任务，先打开 **`trace_ACTF.json`**。要核对某次工具调用的原始记录，查 **`trace.jsonl`**。准备训练数据时，直接读取 **`sft.jsonl`**。
+单会话的文件直接放在 `logs/roller/`。多会话按 `samples/<模型>/<会话>/` 分开，根目录保存汇总文件、任务统计和非空评审日志的副本。
 
 | 文件 | 核心关注点 | 主要用途 |
 |---|---|---|
 | `trace.jsonl` | 发生了什么 | 追溯、调试 |
 | `trace_ACTF.json` | 怎么完成的 | 可视化、轨迹分析 |
-| `trace_SFT.json` | 模型应该怎么回答 | 单样本训练与检查 |
+| `trace_SFT.json` | 模型实际给出的回答 | 单样本训练与检查 |
 | `sft.jsonl` | 有哪些可用训练样本 | 批量训练 |
+| `sft_segments.jsonl` | 哪些是历史，哪些是新回复 | 按窗口训练，避免重复学习旧回复 |
+| `sft_segments_index.jsonl` | 每段来自哪条主会话 | 定位分段文件及窗口序号 |
+| `subagents.jsonl` | 子助手在做什么 | 有独立记录时按父子会话 ID 追溯 |
+| `evaluator_use.log` | 哪一轮得了多少分 | 核对评审依据和失败原因 |
 | `info.json` | 这份样本的基本信息 | 样本管理 |
 | `traj_stats_result.json` | 任务执行质量如何 | Hive 质量统计 |
 
@@ -19,58 +38,190 @@
 
 ✅ 保留　🟡 部分保留或取决于框架　❌ 不保留
 
-| 信息类型 | `trace.jsonl` | `trace_ACTF.json` | `trace_SFT.json` | `sft.jsonl` |
-|---|:---:|:---:|:---:|:---:|
-| 系统提示词 | 🟡 | ✅ | ✅ | ✅ |
-| 用户输入 | ✅ | ✅ | ✅ | ✅ |
-| 模型回答 | ✅ | ✅ | ✅ | ✅ |
-| 模型思考过程 | 🟡 | 🟡 | 🟡 | 🟡 |
-| 工具定义 | 🟡 | 🟡 | ✅ | ✅ |
-| 工具调用参数 | ✅ | ✅ | ✅ | ✅ |
-| 工具返回内容 | ✅ | ✅ | ✅ | ✅ |
-| 工具执行错误标记 | 🟡 | 🟡 | ❌ | ❌ |
-| 每一步开始、结束时间 | 🟡 | 🟡 | ❌ | ❌ |
-| 每一步 Token 消耗 | 🟡 | 🟡 | ❌ | ❌ |
-| 缓存读写用量 | 🟡 | 🟡 | ❌ | ❌ |
-| 模型停止原因 | 🟡 | 🟡 | ❌ | ❌ |
-| 每次模型请求的完整上下文 | 🟡 | ❌ | ❌ | ❌ |
-| 原始请求和响应结构 | 🟡 | ❌ | ❌ | ❌ |
-| 重试、压缩等框架事件 | 🟡 | 🟡 | ❌ | ❌ |
-| 框架特有的运行数据 | ✅ | 🟡 | ❌ | ❌ |
+| 信息类型 | `trace.jsonl` | `trace_ACTF.json` | `trace_SFT.json` | `sft.jsonl` | `sft_segments.jsonl` |
+|---|:---:|:---:|:---:|:---:|:---:|
+| 系统提示词 | 🟡 | ✅ | ✅ | ✅ | 🟡 |
+| 用户输入 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 模型回答 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 模型思考过程 | 🟡 | 🟡 | 🟡 | 🟡 | 🟡 |
+| 工具定义 | 🟡 | 🟡 | ✅ | ✅ | 🟡 |
+| 工具调用参数 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 工具返回内容 | ✅ | ✅ | ✅ | ✅ | 🟡 |
+| 工具执行错误标记 | 🟡 | 🟡 | ❌ | ❌ | ❌ |
+| 每一步开始、结束时间 | 🟡 | 🟡 | ❌ | ❌ | ❌ |
+| 每一步 Token 消耗 | 🟡 | 🟡 | ❌ | ❌ | ❌ |
+| 缓存读写用量 | 🟡 | 🟡 | ❌ | ❌ | ❌ |
+| 模型停止原因 | 🟡 | 🟡 | ❌ | ❌ | ❌ |
+| 每次模型请求的完整上下文 | 🟡 | ❌ | ❌ | ❌ | 🟡 |
+| 原始请求和响应结构 | 🟡 | ❌ | ❌ | ❌ | ❌ |
+| 重试、压缩等框架事件 | 🟡 | 🟡 | ❌ | ❌ | ❌ |
+| 框架特有的运行数据 | ✅ | 🟡 | ❌ | ❌ | ❌ |
 
-上表以源数据中有相应记录、对应文件成功生成为前提。部分框架的系统提示词和工具定义来自代理请求，因此在 `trace.jsonl` 中找不到的内容，也可能出现在 ACTF 和 SFT 中。
+✅ 以源数据中存在该信息且文件已生成为前提。分段文件保留窗口起点的历史和后续新消息。原始请求体仍需查 `logs_proxy/traj/data/`。
 
-用浏览器打开本地的[离线查看器](viewer.html)，选择 `logs/roller/` 文件夹。将鼠标移到文件标签上，就能看到第一张表中的关注点和用途。`info.json` 和 `traj_stats_result.json` 在右侧「执行详情 → 概览」中，分别对应「Roller 运行信息」和「Hive 轨迹统计」。
+## 为什么有 14 步、6 段，却只有 4 个窗口？
 
-## 从任务轨迹到训练样本
+**一步是主助手的一次回复。** 一次回复可以同时调用多个工具。**一段是可连续用于训练的一组回复。** 当模型下一次看到的历史发生变化，就可能另起一段。
 
-ACTF 记录任务的执行过程，SFT 是用于监督微调的对话样本。如果会话中断或发生过上下文压缩，仍然可以查看已记录的步骤，但这段对话可能不会进入训练集。
+以 Claude Code 任务 **#4229** 为例，沿同一列向下看，就能找到这一步属于哪一段。
 
-```mermaid
-flowchart TB
-    A["任务结束<br/>读取主会话"] --> B["整理对话和工具调用"]
-    P["运行日志、数据库<br/>和模型请求记录"] -.->|按需补充| B
-    B --> R["trace.jsonl<br/>逐条查看事件"]
-    B --> T["trace_ACTF.json<br/>逐步查看任务过程"]
-    T -->|通过校验| S["trace_SFT.json<br/>一个会话一份样本"]
-    T -->|跳过训练样本| K["保留轨迹<br/>在日志中说明原因"]
-    S -->|每份样本写一行| J["sft.jsonl<br/>汇总本次任务的样本"]
-    K -.->|不写入这段对话| J
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class A,P source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class B step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class R,T,S,J file
-    classDef note fill:#f1f5f9,stroke:#94a3b8,color:#334155
-    class K note
+```text
+ACTF      01  02  03  04  05  06  07  08  09  10  11  12  13  14
+Roller    R1  R2  R2  R2  R2  R2  R2  R2  R3  R4  R4  R5  R5  R6
+PanguML   P1  P1  P1  P1  P1  P1  P1  P1  P2  P3  P3  P4  P4  P4
 ```
 
-`trace.jsonl` 每行记录一条事件，`sft.jsonl` 每行保存一份完整的训练样本。如果只有一个会话通过校验，`sft.jsonl` 就只有一行，内容与该会话的 `trace_SFT.json` 相同。如果有 ACTF 但没有会话通过校验，`sft.jsonl` 就是空的。
+- **第 9、10、12 步**之前各发生一次原生压缩。Claude Code 的 PanguML 按这 3 个边界切出 4 个窗口。
+- **第 2、14 步**的请求还改写了历史工具调用。Roller 另切两次，所以 P1 对应 R1、R2，P4 对应 R5、R6。
 
-单会话任务的文件直接放在 `logs/roller/`。多会话任务把各自的轨迹、训练样本和 `info.json` 放在 `logs/roller/samples/<模型>/<会话>/`，整个任务共用一份 `sft.jsonl` 和一份 `traj_stats_result.json`。
+### Roller 怎么决定是否另起一段？
 
-## 从一次 Hermes 任务看四个文件的关系
+```mermaid
+flowchart TD
+    A["核对下一次请求和实际回复"] --> B{"能与主会话逐步对上<br/>且回复正常结束？"}
+    B -->|否| X["保留可用轨迹<br/>这条会话不导出 SFT"]
+    B -->|是| C{"匹配到原生压缩边界？"}
+    C -->|是| D["另起一段<br/>使用压缩后的实际输入"]
+    C -->|否| E{"工具定义和已有历史一致<br/>且没有额外的助手回复？"}
+    E -->|是| F["接到当前段末尾"]
+    E -->|否| G["另起一段<br/>记录第一处变化"]
+    classDef split fill:#fff2cf,stroke:#bd7b18,color:#6b4009
+    class D,G split
+    style F fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style X fill:#fee2e2,stroke:#ef4444,color:#7f1d1d
+```
+
+上图适用于能逐次核对请求的会话。**短对话也会分段。** TaiChu #4254 全程只有 8 步，第 6 次请求把两条超过 1.8 万字符的工具结果各缩短到 5,180 个字符。模型看到的内容变了，即使没有原生压缩事件，也要另起一段。
+
+**历史可以重复，训练目标只数一次。** R2 里能看到第 1 步，但新增回复只有第 2～8 步。`target_start_index` 是第一条新助手消息在 `messages` 中的下标，从 0 开始。核对时，只统计从这里往后的 `assistant` 消息。
+
+| 会话结果 | 到哪里看 |
+|---|---|
+| 普通样本 | `trace_SFT.json`，汇总到 `sft.jsonl`，一行一份 |
+| 分段样本 | `sft_segments/` 下每段一份，汇总到 `sft_segments.jsonl`。只有分段时 `sft.jsonl` 为空 |
+| 未通过校验 | 查 `info.json` 中的 `runtime.trajectory_conversion.error`。中途出现 `length`、`max_tokens`、`error` 或 `aborted` 的步骤，后续重试成功也不导出整条会话的 SFT |
+
+## 主会话和子助手怎么区分？
+
+同一问题的多轮追问通常属于一条主会话。独立问题可以各有一份 ACTF。子助手有自己的上下文，主会话只记录它实际发出的委派和收到的结果。
+
+```mermaid
+flowchart LR
+    M["主助手发起委派"] --> A["主会话 ACTF<br/>工具调用与返回"]
+    M -.-> S["子助手独立执行"]
+    S -->|Codex、OpenClaw 文件、Hermes| F["subagents.jsonl"]
+    S -->|Claude Code、TaiChu| T["trace.jsonl 内的子助手事件"]
+    A --> V["查看器 · 子助手树"]
+    F --> V
+    T --> V
+```
+
+只有找到能核实父子关系的记录才写 `subagents.jsonl`。它是 Hive 的补充文件，子助手内部回复不计入主会话的 SFT。树上显示「已接收」时，仍需查看是否有完成或回传证据。
+
+## 本地网关的辅助作用
+
+各个 Harness 自己决定何时压缩上下文、何时调用子助手（Subagent）。本地网关 `llm_proxy_lite` 把经过它的模型请求和响应记在 `logs_proxy/traj/data/`，供转换时核对。
+
+| 场景 | 网关记录能帮忙核对什么 | 还要看什么 |
+|---|---|---|
+| 上下文压缩 | 对比相邻请求，查看模型收到的历史消息、摘要和工具定义有哪些变化 | 历史变短也可能是工具结果被截短。确认原生压缩要看框架的压缩事件 |
+| 子助手 | 用响应 ID 匹配主会话的请求。Codex 可用 `thread-id` 区分主线程和子线程 | 谁委派了谁、是否完成和回传，要查原生会话和运行日志 |
+
+## 8 种 Harness 分别怎么转换？
+
+### OpenClaw
+
+主会话的 `responseId` 用来找真实请求。只有 `sessions_spawn` 返回的 `childSessionKey` 与运行日志的 `sessionKey`、子文件的会话 ID 都能核对时，才提取子助手事件。#4269 有两个子助手，各 8 条事件。
+
+```mermaid
+flowchart LR
+    A["会话消息"] -->|回复 ID| B["匹配请求和工具定义"] --> C["主会话 ACTF"]
+    D["运行日志中的系统提示词"] --> C
+    E["委派返回的会话键"] --> F["匹配子会话文件"] --> G["子助手事件"]
+```
+
+### OpenClaw TUI
+
+使用 SQLite 时，按 `session_id` 拆开，按 `seq` 排序，合并明文和 Zstd 事件。数据库里的多个会话各自转换。
+
+```mermaid
+flowchart LR
+    A["会话 JSONL"] --> C["按 OpenClaw 规则转换"]
+    B[("openclaw-agent.sqlite")] --> D["拆分会话并解压事件"] --> C
+    C --> E["每个会话一份 ACTF"]
+```
+
+### Hermes
+
+会话快照可能只保留部分轮次。脚本用同一会话的数据库记录和实际请求复核历史。#4270 中可确认子会话的 4 条消息，但没有对应的委派 ID，因此只挂在父会话下。
+
+```mermaid
+flowchart LR
+    A["会话 JSON"] --> B["核对对话顺序和请求"] --> C["主会话 ACTF"]
+    D[("state.db")] --> B
+    D -->|source 为 subagent| E["按 parent_session_id 取子消息"] --> F["子助手事件"]
+    G["代理记录"] --> B
+```
+
+### Claude Code
+
+主助手一次回复可能拆成多条记录。按消息 ID 合并后才算一步。`compact_boundary` 标记原生压缩，重放时发生的工具参数变化也可能让 Roller 另起一段。
+
+```mermaid
+flowchart LR
+    A["主会话"] --> B["只合并主线回复"] --> C["ACTF 与训练样本"]
+    D["代理请求"] -->|消息 ID| B
+    A --> E["trace.jsonl"]
+    F["subagents/ 中的子会话"] --> E
+```
+
+### Codex
+
+#4268 的统计文件指向子线程。转换时沿 `parent_thread_id` 找到 11 步的主会话，另存子线程的 26 条事件。父子线程可以共用 `prompt_cache_key`，请求优先按 `thread-id` 匹配。只有缺少该请求头时才回退到缓存键。
+
+```mermaid
+flowchart LR
+    A["选中的 rollout"] --> B{"有父线程？"}
+    B -->|有| C["沿父 ID 找回主线程"] --> D["按线程匹配 Responses 请求"]
+    B -->|无| D
+    D --> E["主会话步骤和工具快照"]
+    C --> F["另存子线程事件"]
+```
+
+### Pi
+
+从当前叶节点沿 `parentId` 回溯，其他分支仍在原始轨迹中。当前 Roller 导出器不写 Pi 的普通或分段 SFT。缺少 `*.calls.jsonl` 时可查 ACTF 的 `sft_unavailable_reason`。
+
+```mermaid
+flowchart LR
+    A["会话分支"] --> B["完整事件保存在 trace.jsonl"]
+    A --> C["沿当前分支回溯"] --> D["当前分支 ACTF"]
+```
+
+### DSH
+
+`.zstd` 是磁盘文件的压缩格式。判断上下文是否压缩要看 `compaction/` 事件。#4272 记录的是 `CONTEXT_WINDOW_EXCEEDED`，可查原始事件；该次没有可用的 ACTF。
+
+```mermaid
+flowchart LR
+    A["解压 session.jsonl.zstd"] --> B["完整回复给出 responseId"]
+    B --> C["找到唯一对应的请求"] --> D["合并流式片段，生成 ACTF"]
+    E["网关记录"] --> C
+```
+
+### TaiChu
+
+按 `attempt_id` 核对请求和回复。已配对且内容为空的 `error` 尝试只保留在事件里，后续成功重试仍可参与训练。检查点和重复引用不另算步骤。
+
+```mermaid
+flowchart LR
+    A["会话账本"] --> B["配对 model_input 和 model_output"]
+    B --> C["有效回复和工具结果"] --> D["ACTF 与训练窗口"]
+    A --> E["trace.jsonl 保留重试及子助手事件"]
+```
+
+<details>
+<summary>实例 · Hermes 的一次回复调用了 3 个工具，为什么 ACTF 只记 1 步？</summary>
 
 这次任务的第 4 步，模型同时发起两次搜索和一条终端命令。三个结果都返回后，模型才继续回答。
 
@@ -83,12 +234,6 @@ flowchart LR
     RA --> N["第 5 步<br/>模型继续回答"]
     RB --> N
     RC --> N
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class M,N source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class A,B,C step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class RA,RB,RC file
 ```
 
 A、B、C 代表三个不同的调用 ID。两次搜索用的都是 `search_files`，即使 B 先返回，脚本也能根据 ID 找到对应的搜索请求。
@@ -100,9 +245,6 @@ A、B、C 代表三个不同的调用 ID。两次搜索用的都是 `search_file
 | `trace_SFT.json` | 1 条 `assistant` 消息后面紧跟 3 条 `tool` 消息 | **25 条消息**，包括 1 条系统提示词和 24 条对话消息 |
 | `sft.jsonl` | 第 4 步和其他步骤一起保存在同一行 | **1 条样本**，包含整个会话 |
 
-<details>
-<summary>展开查看如何用调用 ID 核对两次搜索的结果</summary>
-
 | 核对项 | ACTF 中的字段 | SFT 中的字段 |
 |---|---|---|
 | 搜索 A | `steps[3].assistant_content.tool_calls[0].id` | `messages[8].tool_calls[0].id` |
@@ -113,224 +255,13 @@ A、B、C 代表三个不同的调用 ID。两次搜索用的都是 `search_file
 
 </details>
 
-## 8 种 Harness 分别怎么转换
+## 找不到结果时怎么查？
 
-[任务统计脚本](../scripts/task_status.py#L465) 通过 [harness_adapter.py](../scripts/harness_adapter.py) 找到主会话，再交给[转换脚本](export_roller.py#L532)。下面每张图都用**蓝色**表示数据来源，**黄色**表示处理过程，**绿色**表示输出文件，**灰色**表示跳过或停止的情况。
-
-下表每行取自一个实际任务。点击框架名称，可以直接查看它的转换图。
-
-| Harness | 关键处理 | 事件数 | ACTF 步数 | 训练样本数 |
-|---|---|---:|---:|---:|
-| [OpenClaw](#openclaw) | 用回复 ID 找到模型收到的工具列表 | 12 | 4 | 1 |
-| [OpenClaw TUI](#openclaw-tui) | 从会话文件或 SQLite 读取记录 | 12 | 3 | 1 |
-| [Hermes](#hermes) | 按消息顺序补充时间、请求和用量 | 46 | 11 | 1 |
-| [Claude Code](#claude-code) | 保留子任务记录，单独整理主会话 | 22 | 4 | 1 |
-| [Codex](#codex) | 按模型请求分轮，核对每轮的工具定义 | 51 | 9 | 1 |
-| [Pi](#pi) | 沿当前分支还原对话 | 13 | 5 | 0 |
-| [DSH](#dsh) | 用完整回复的 ID 找回本轮请求 | 195 | 6 | 1 |
-| [TaiChu](#taichu) | 从同一份文件中筛选对话和工具事件 | 103 | 5 | 1 |
-
-图中的代理记录来自 `logs_proxy/traj/data/*.jsonl`。下面的图主要展示轨迹的生成过程，训练样本的导出步骤见[总览图](#从任务轨迹到训练样本)。
-
-### OpenClaw
-
-这次任务中，模型只调用了 `exec`，但它当时可以使用 32 个工具。会话文件记录了它**用了什么**，发给模型的请求还记录了它**可以用什么**。
-
-```mermaid
-flowchart LR
-    M["会话文件<br/>对话、调用和用量"] -->|原样复制| R["trace.jsonl"]
-    M -->|回复 ID| J["找到这次回复<br/>对应的模型请求"]
-    P["代理记录<br/>请求中的工具列表"] --> J
-    M -->|对话和用量| A["trace_ACTF.json<br/>每一步的调用和结果"]
-    J -->|工具定义| A
-    E["运行事件<br/>系统提示词"] --> A
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class M,P,E source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class J step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class R,A file
-```
-
-[转换脚本](export_roller.py#L74) 优先从同名的 `*.trajectory.jsonl` 读取系统提示词，缺少时再查匹配到的请求。工具定义优先取自请求，找不到时再查运行事件。
-
-### OpenClaw TUI
-
-TUI 可以把多个会话存在同一个数据库里。转换时，脚本会先把它们分开，避免把不同任务的消息串到一起。
-
-```mermaid
-flowchart LR
-    J["会话 JSONL"] -->|优先读取| C["直接按 OpenClaw 规则转换"] --> R["当前会话的轨迹"]
-    DB[("SQLite<br/>多个会话")] -->|没有 JSONL 时| S["按会话 ID 拆分<br/>排序并解压事件"]
-    S --> A["会话甲的轨迹<br/>trace.jsonl 和 ACTF"]
-    S --> B["会话乙的轨迹<br/>trace.jsonl 和 ACTF"]
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class J,DB source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class S,C step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class R,A,B file
-```
-
-[拆分会话](export_roller.py#L484)时，脚本按 `session_id` 从 `openclaw-agent.sqlite` 中取出同一会话的消息和运行记录，再按 `seq` 排序。上表的样本直接读取了 JSONL，图中另一路展示数据库的处理方式。
-
-### Hermes
-
-Hermes 的消息、时间和模型请求分别保存在三个地方。脚本先按会话文件排好消息，再逐条查找对应的时间和请求。
-
-```mermaid
-flowchart LR
-    M["session_*.json<br/>消息和调用顺序"] --> X["按消息顺序<br/>还原每一轮对话"]
-    D[("state.db<br/>消息时间")] -->|核对同一条消息| X
-    P["代理记录<br/>请求、响应和用量"] -->|按 ID 或正文匹配| X
-    X --> R["trace.jsonl<br/>请求、响应和消息"]
-    X --> A["trace_ACTF.json<br/>回复、工具结果和用量"]
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class M,D,P source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class X step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class R,A file
-```
-
-有工具调用时，脚本会[按调用 ID 匹配](export_roller.py#L138)代理记录。只有文字回复时，还要核对正文和系统提示词。如果有多条记录符合条件，脚本会跳过这次匹配。[转换时](export_roller.py#L210)还会检查 `logs/agent.log`，会话发生过上下文压缩时跳过普通 SFT。
-
-### Claude Code
-
-要查看子任务具体做了什么，打开 `trace.jsonl`。只想看主任务怎样一步步完成，打开 `trace_ACTF.json`。
-
-```mermaid
-flowchart LR
-    M["主会话"] --> F["按事件 ID 去重<br/>按时间排序"]
-    S["子任务记录<br/>subagents/"] --> F
-    F --> R["trace.jsonl<br/>保留主会话和子任务"]
-    M --> T["只整理主会话<br/>合并同一回复的片段"]
-    P["代理记录"] -->|按主会话消息 ID 匹配| T
-    T --> A["trace_ACTF.json<br/>主会话的执行步骤"]
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class M,S,P source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class F,T step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class R,A file
-```
-
-[转换脚本](export_roller.py#L441) 用主会话的消息 ID 匹配代理请求。如果没有匹配的代理记录，脚本会读取会话文件中保存的请求信息。
-
-### Codex
-
-模型的一次回复可能分成思考、文字和工具调用等多条记录。工具执行完时，模型的这一轮请求可能早已结束。
-
-```mermaid
-flowchart LR
-    M["rollout-*.jsonl<br/>会话事件"] -->|原样复制| R["trace.jsonl"]
-    M --> T["按 token_count 分轮<br/>按调用 ID 找回结果"]
-    M -->|会话 ID| K["核对每轮请求<br/>收到的工具定义"]
-    P["代理记录<br/>Responses 请求"] --> K
-    T --> A["trace_ACTF.json<br/>步骤和工具快照"]
-    K --> A
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class M,P source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class T,K step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class R,A file
-```
-
-[转换脚本](export_roller.py#L460) 用会话 ID 匹配请求的 `prompt_cache_key`。即使某轮没有调用工具，也要核对该轮的工具列表。缺少代理记录时，脚本只采用会话中明确保存的工具定义。
-
-### Pi
-
-从较早的消息重新开始对话时，Pi 会保留旧的对话分支。生成 ACTF 时，脚本只沿[当前分支](pi.py#L55)回溯。
-
-```mermaid
-flowchart LR
-    S["会话文件<br/>包含全部分支"] -->|原样复制| R["trace.jsonl<br/>保留所有分支"]
-    S --> B["从最后一个节点<br/>沿 parentId 回溯"]
-    B --> A["trace_ACTF.json<br/>只包含当前分支"]
-    B --> V["逐次核对调用<br/>失败时注明原因"]
-    C["*.calls.jsonl<br/>模型调用记录"] --> V
-    V --> A
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class S,C source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class B,V step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class R,A file
-```
-
-Pi 的训练数据需要[逐次核对模型调用](pi.py#L631)。当前脚本只做校验，不导出分段训练数据。缺少 `*.calls.jsonl` 时，具体原因会写入 ACTF 的 `sft_unavailable_reason`。
-
-因此，单个 Pi 会话转换成功后，通常会看到下面三个文件。
-
-```text
-logs/roller/
-├── trace.jsonl        完整会话
-├── trace_ACTF.json    当前分支
-└── sft.jsonl          空文件，没有普通 SFT 样本
-```
-
-### DSH
-
-DeepSeek 先写入回复片段，最后才在完整回复中给出 ID。[转换脚本](export_roller.py#L297) 用这个 ID 找回原请求，再把请求放回第一段回复之前。
-
-```mermaid
-flowchart TB
-    F["压缩的会话文件"] --> I["解压并读到完整回复<br/>取出 responseId"]
-    I --> M{"能匹配到<br/>唯一的原请求吗？"}
-    P["代理记录"] --> M
-    M -->|能| R["trace.jsonl<br/>请求 → 片段 → 完整回复"]
-    M -->|能| A["trace_ACTF.json<br/>按完整回复划分步骤"]
-    M -->|不能| K["停止转换该会话"]
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class F,P source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class I,M step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class R,A file
-    classDef note fill:#f1f5f9,stroke:#94a3b8,color:#334155
-    class K note
-```
-
-上表的 DSH 样本有 195 条事件，其中包括 188 条通知、6 条请求和 1 条元数据。模型实际回复了 6 次，所以 ACTF 里只有 6 步。匹配时还会核对模型名称和请求中的消息。
-
-### TaiChu
-
-TaiChu 在一份文件中保存了模型输入、回复和工具结果，不需要再查代理记录。
-
-```mermaid
-flowchart LR
-    S["会话文件<br/>或备用事件记录"] -->|原样复制| R["trace.jsonl<br/>保留全部事件"]
-    S --> C["首次模型输入<br/>取提示词和工具定义"]
-    S --> T["用户消息、模型回复<br/>和工具结果按顺序配对"]
-    S --> K["检查点和重复引用<br/>不单独计为步骤"]
-    C --> A["trace_ACTF.json<br/>实际对话和工具调用"]
-    T --> A
-    classDef source fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    class S source
-    classDef step fill:#fef3c7,stroke:#d97706,color:#78350f
-    class C,T step
-    classDef file fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class R,A file
-    classDef note fill:#f1f5f9,stroke:#94a3b8,color:#334155
-    class K note
-```
-
-[TaiChu 适配器](../scripts/harness_adapter.py#L1681) 优先读取 `session-transcripts/` 下的会话文件，找不到时再读取 `taichu-session-ledger.jsonl`。上表的样本有 103 条事件，其中只有 5 条 `model_output`，因此[转换脚本](export_roller.py#L372)生成了 5 步。
-
-## 找不到结果文件时怎么排查
-
-| 看到的情况 | 建议检查 |
+| 现象 | 从这里查 |
 |---|---|
-| 没有 `logs/roller/` | 打开 `logs/traj_stats_result.json`，检查 `harness` 和 `agents[].trajectory`。如果没有找到主会话，脚本会跳过转换 |
-| 只有 `trace.jsonl` | 在任务日志中搜索 `[roller]` 和 `转换失败`，查看哪条记录无法解析或缺少哪些数据 |
-| 有 ACTF，没有 `trace_SFT.json` | 在日志中搜索 `跳过 SFT`。常见原因包括上下文压缩、会话中断、工具调用缺少结果。Pi 的处理方式见[上文](#pi) |
-| `sft.jsonl` 是空文件 | 至少一个会话生成了 ACTF，但没有会话通过普通 SFT 的导出校验 |
+| 没有 `roller/` 或只有原始事件 | 查看 `logs/traj_stats_result.json` 的 `agents[].trajectory` 以及任务日志中 `[roller]` 的失败原因。Codex 还会沿父 ID 核对主会话 |
+| ACTF 有记录，训练样本集为空 | 先看「分段 SFT」，再查「完整性检查」。例如 #4269 第 20 步触及输出上限，39 步 ACTF 仍可查看 |
+| 有交付物却看不到评分 | 检查 `evaluator_use.log` 是否有能归到当前会话的有效 `evaluation.completion`。零分与未提供评分含义不同 |
+| 只有委派调用，没有内部步骤 | 先找 `subagents.jsonl` 或 `trace.jsonl` 中的子助手事件。缺失时只能核实主会话留下的委派记录 |
 
-核对用量时也要留意，部分转换器在原始记录缺少用量时会按 Roller 的规则写入 `0`。仅凭这个值无法确定模型实际消耗了多少 token。
-
-## 代码与来源
-
-[run_stats()](../scripts/task_status.py#L500) 先保存统计结果，再调用 [export_roller()](export_roller.py#L532)。除 Pi 外，其余 7 种 Harness 共用 [ACTF 步骤和轨迹的生成逻辑](openclaw.py#L327)。[sft.py](sft.py#L222) 负责检查对话、工具调用和图片，并生成普通训练样本。
-
-转换逻辑参考并改编自 [Valen-Team/Roller](https://github.com/Valen-Team/Roller) 0.8.0，沙箱无需安装 `roller-agent`。
+[任务统计入口](../scripts/task_status.py) 调用 [Roller 导出器](export_roller.py) 和 [SFT 校验与分段逻辑](sft.py)，再导出 [PanguML](panguml/README.md)。转换逻辑参考并改编自 [Valen-Team/Roller](https://github.com/Valen-Team/Roller) 0.8.0，沙箱无需安装 `roller-agent`。
