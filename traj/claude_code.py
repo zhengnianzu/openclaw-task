@@ -388,7 +388,8 @@ def convert_claude_code_trace(
                 if call_id in existing_ids or call_id in completed_calls:
                     continue
                 assistant["tool_calls"].append(call)
-                turn["tools"].append(deepcopy(call))
+                # 分段校验会用网关原文还原 Bash 命令。两处引用同一次调用，避免参数不一致。
+                turn["tools"].append(call)
                 pending_calls[call_id] = (turn, call)
                 existing_ids.add(call_id)
             turn["finished_at"] = timestamp or turn["finished_at"]

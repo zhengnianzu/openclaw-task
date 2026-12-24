@@ -1,4 +1,4 @@
-"""把 ACTF 转换成普通 SFT 训练样本，校验角色顺序、图像、工具定义及调用配对。"""
+"""从 ACTF 生成普通 SFT，从逐次核实的模型请求生成带训练起点的分段 SFT。"""
 
 # 来源：Roller 0.8.0（Valen-Team/Roller），Apache-2.0（https://www.apache.org/licenses/LICENSE-2.0）。
 # 本项目从 sft 提取并调整，仅保留任务端转换所需逻辑。
@@ -174,7 +174,7 @@ def _image_data_uri(block: Any, field: str) -> str:
 
 
 def _message_content(
-    value: Any, field: str, *, preserve_text_parts: bool = False
+    value: Any, field: str, *, preserve_text_parts: bool = False, separator: str = "\n"
 ) -> str | list[dict[str, Any]]:
     if isinstance(value, str):
         return value
@@ -215,8 +215,142 @@ def _message_content(
                 f"{block_field} is non-text; SFT export would lose data"
             )
     if not has_image and not preserve_text_parts:
-        return "\n".join(part["text"] for part in parts)
+        return separator.join(part["text"] for part in parts)
     return parts
+
+
+def _captured_messages(messages, anthropic):
+    """按 Roller compaction_parsers 还原请求。历史消息必须取自当次请求，不能从 ACTF 倒推。"""
+    for message in messages:
+        role, value = message["role"], message.get("content")
+        if role not in {"system", "developer", "user", "assistant", "tool"}:
+            raise SFTConversionError(f"无法转换消息角色 {role}")
+        if role == "assistant":
+            reasoning = message.get("reasoning_content") or ""
+            tools = message.get("tool_calls") or []
+            if anthropic and isinstance(value, list):
+                if any(b["type"] not in {"text", "thinking", "tool_use"} for b in value):
+                    raise SFTConversionError("无法无损转换 Anthropic 助手消息")
+                tools = [{"id": b["id"], "name": b["name"], "arguments": b["input"]}
+                         for b in value if b["type"] == "tool_use"]
+                reasoning = "\n\n".join(b["thinking"] for b in value if b["type"] == "thinking")
+                value = "\n\n".join(b["text"] for b in value if b["type"] == "text")
+            elif isinstance(value, list):
+                value = "".join(b["text"] for b in value)
+            yield {"role": role, "reasoning_content": _string(reasoning, "reasoning_content"),
+                   "content": _string("" if value is None else value, "content"),
+                   "tool_calls": [_normalize_tool_call(c, "tool_calls") for c in tools]}
+        elif anthropic and role == "user" and isinstance(value, list):
+            # Anthropic 把工具结果嵌在 user 内。按 Roller 默认布局将返回的图片放在紧随其后的 user 中。
+            parts = []
+            for block in value:
+                if block["type"] != "tool_result":
+                    parts.append(block)
+                    continue
+                if parts:
+                    yield {"role": "user", "content": _message_content(parts, role, separator="")}
+                    parts = []
+                content = _message_content(block.get("content", ""), "tool", separator="")
+                images = []
+                if isinstance(content, list):
+                    images = [p for p in content if p["type"] == "image_url"]
+                    content = "".join(p["text"] for p in content if p["type"] == "text")
+                yield {"role": "tool", "tool_call_id": block["tool_use_id"], "content": content}
+                if images:
+                    yield {"role": "user", "content": images}
+            if parts:
+                yield {"role": "user", "content": _message_content(parts, role, separator="")}
+        else:
+            sep = "" if anthropic or role in {"system", "developer"} else "\n"
+            result = {"role": role, "content": _message_content(value, role, separator=sep)}
+            if role == "tool":
+                result["tool_call_id"] = message["tool_call_id"]
+            yield result
+
+
+def _same_calls(sent, recorded):
+    # Harness 重放时可能重写 ID、补默认参数。模型实际发出的每个参数都必须保留。
+    if len(sent) != len(recorded):
+        return False
+    for a, b in zip(sent, recorded):
+        left, right = a["function"], b.get("function", b)
+        if left["name"] != right["name"]:
+            return False
+        args = json.loads(_arguments_json(right.get("arguments", {}), "arguments"))
+        if any(k not in args or args[k] != v for k, v in json.loads(left["arguments"]).items()):
+            return False
+    return True
+
+
+def _window_break(previous, prompt, tools):
+    """仅当新请求完整重放上个窗口，且新增部分没有其他助手回复，才合并训练目标。"""
+    if tools != previous["tools"]:
+        return {"reason": "tools_changed"}
+    for i, old in enumerate(previous["messages"]):
+        difference = "missing"
+        if i < len(prompt):
+            new = prompt[i]
+            if old == new:
+                continue
+            if old["content"] != new["content"]:
+                images = [[p for p in v if p["type"] == "image_url"] if isinstance(v, list) else []
+                          for v in (old["content"], new["content"])]
+                difference = "image" if images[0] != images[1] else "text"
+            else:
+                a, b = old.get("tool_calls", []), new.get("tool_calls", [])
+                if (old["role"] == new["role"] and old.get("reasoning_content") == new.get("reasoning_content")
+                        and _same_calls(a, b)):
+                    continue
+                # Roller 的诊断按原始参数字符串比较，仅忽略重放时可能变化的工具 ID。
+                if [c["function"] for c in a] != [c["function"] for c in b]:
+                    difference = "tool_calls"
+                elif old.get("reasoning_content") != new.get("reasoning_content"):
+                    difference = "reasoning"
+                else:
+                    difference = "other"
+        return {"reason": "message_differs", "message_index": i, "role": old["role"], "difference": difference}
+    for i in range(len(previous["messages"]), len(prompt)):
+        if prompt[i]["role"] == "assistant":
+            return {"reason": "assistant_beyond_prefix", "message_index": i}
+
+
+def build_segments(steps, calls):
+    """逐次核对主会话响应。全部步骤匹配后才允许写文件，避免把半条轨迹交给训练。"""
+    windows = []
+    seen = set()
+    for i, (call_id, request, reply, anthropic, boundary) in enumerate(calls):
+        if i >= len(steps) or not call_id or call_id in seen:
+            raise SFTConversionError("主会话代理请求缺少唯一标识或数量不符")
+        seen.add(call_id)
+        target, = _captured_messages([reply], anthropic)
+        expected = steps[i]["assistant_content"]
+        if (target["role"] != "assistant" or target["content"] != expected["content"]
+                or not _same_calls(target["tool_calls"], expected.get("tool_calls", []))):
+            raise SFTConversionError(f"第 {i + 1} 步与代理响应不一致")
+        target["reasoning_content"] = expected.get("reasoning_content", target["reasoning_content"])
+        messages, tools = request["messages"], request.get("tools", [])
+        if anthropic:
+            if request.get("system"):
+                messages = [{"role": "system", "content": request["system"]}, *messages]
+            tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
+                      "parameters": t.get("input_schema", {})}} for t in tools]
+        prompt = list(_captured_messages(messages, anthropic))
+        if not prompt or not isinstance(tools, list):
+            raise SFTConversionError("分段缺少真实输入或工具定义格式异常")
+        change = _window_break(windows[-1][1], prompt, tools) if windows and not boundary else None
+        if not windows or boundary or change:
+            meta = {"path": f"sft_segments/{len(windows)+1:04d}.json", "window_index": len(windows),
+                    "boundary_source": "native_boundary" if boundary else "observed_context_change" if change else "initial",
+                    "boundary_event_id": boundary, "first_call_id": call_id}
+            if change:
+                meta["window_break"] = change
+            windows.append((meta, {"messages": [], "tools": tools, "target_start_index": len(prompt)}))
+        # 合并时用最近一次请求中的真实上下文，训练起点仍是本窗口首个助手回复。
+        windows[-1][0]["last_call_id"] = call_id
+        windows[-1][1]["messages"] = [*prompt, target]
+    if len(seen) != len(steps) or not windows:
+        raise SFTConversionError(f"主会话只匹配到 {len(seen)}/{len(steps)} 个请求")
+    return windows
 
 
 def actf_to_sft(trajectory: Mapping[str, Any]) -> dict[str, Any]:

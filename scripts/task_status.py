@@ -518,6 +518,11 @@ def run_stats(config_file: Optional[str] = None, traj_stats_result: Optional[str
         except Exception as exc:
             # 转换是附加产物，不能改变任务执行结果或掩盖原始异常。
             print(f"[roller] 转换失败：{exc}")
+        try:
+            from traj.export_panguml import export_panguml
+            export_panguml(result, PROJECT_ROOT, result_path.parent / "panguml")
+        except Exception as exc:
+            print(f"[panguml] 转换失败：{exc}")
     return result_path
 
 

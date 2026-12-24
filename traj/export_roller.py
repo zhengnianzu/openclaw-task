@@ -2,7 +2,7 @@
 
 支持 OpenClaw、OpenClaw TUI、Hermes、Claude Code、Codex、Pi、DSH 和 TaiChu。
 原生 JSONL 直接复制，SQLite 按序还原，Hermes 和 DSH 转为事件流。
-仅在校验通过时写普通 SFT，汇总文件 sft.jsonl 可以为空。
+普通和分段 SFT 分开汇总，只有核实过的真实上下文才能进入训练样本。
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from .deepseek import deepseek_events_to_actf
 from .hermes import hermes_events_to_actf
 from .openclaw import extract_wire_tools, openclaw_events_to_actf, tool_result
 from .pi import convert_pi_session_trace, read_pi_session, verify_pi_session_sft
-from .sft import SFTConversionError, actf_to_sft
+from .sft import SFTConversionError, actf_to_sft, build_segments
 from .storage import atomic_write_json, read_jsonl, safe_component, write_jsonl
 
 
@@ -121,18 +121,60 @@ def _openclaw(task: Path, path: Path, sid: str, tmp: Path):
         write_jsonl(path, rows)
     actf = openclaw_events_to_actf(rows, system_prompts=prompts, tools=tools, wire_trace=wire)
     reason = None
-    if any(r.get("type") == "compaction" for r in rows) or any(
-        e["type"] == "model.completed" and e["data"].get("compactionCount") for e in events
-    ):
-        reason = "上下文已压缩"
+    # 网关可能以 stop 写入压缩失败等提示。这些消息保留在轨迹中，不能作为模型答案训练。
+    if any(m.get("provider") == "openclaw" and m.get("model") == "gateway-injected" for m in replies):
+        reason = "含 OpenClaw 网关注入的非模型回复"
     elif replies and replies[-1].get("stopReason") in {"error", "aborted", "length"}:
         reason = "会话异常终止"
     elif any(":subagent:" in e.get("sessionKey", "") for e in events):
         reason = "子 Agent 会话"
+    elif any(r.get("type") == "compaction" for r in rows) or any(
+        e["type"] == "model.completed" and e["data"].get("compactionCount") for e in events
+    ):
+        reason = "上下文已压缩"
     elif not prompts:
         reason = "缺少可核对的系统提示词"
     model = next((m["model"] for m in replies if m.get("model")), "unknown")
     return actf, model, reason, path
+
+
+def _chat_response(res):
+    """合并 Chat Completions 流，普通轨迹和分段校验共用。"""
+    response = res.get("json") or {}
+    if res.get("chunks"):
+        # SSE 的工具参数和思考文本可能跨多个 delta，不能取最后一个块。
+        msg, tools, finish = {}, {}, None
+        for part in res["chunks"]:
+            for field in ("id", "model", "created", "system_fingerprint", "usage"):
+                if field in part and (field != "usage" or part[field]):
+                    response[field] = part[field]
+            if part.get("object") == "chat.completion.chunk":
+                response["object"] = "chat.completion"
+            for choice in part.get("choices") or []:
+                if choice.get("index") != 0:
+                    continue
+                finish = choice.get("finish_reason") or finish
+                delta = choice.get("delta") or {}
+                if delta.get("role"):
+                    msg["role"] = delta["role"]
+                for field in ("content", "reasoning_content", "reasoning"):
+                    if delta.get(field) is not None:
+                        msg[field] = msg.get(field, "") + delta[field]
+                # 同一轮可并行调用多个工具，按 index 合并各自的名称和参数片段。
+                for call in delta.get("tool_calls") or []:
+                    tool = tools.setdefault(call["index"], {"function": {}})
+                    tool.update({k: call[k] for k in ("id", "type") if call.get(k)})
+                    for k, v in (call.get("function") or {}).items():
+                        if v:
+                            tool["function"][k] = tool["function"].get(k, "") + v
+        if not finish:
+            return None
+        if tools:
+            msg["tool_calls"] = [tools[i] for i in sorted(tools)]
+        response["choices"] = [{"index": 0, "message": msg, "finish_reason": finish}]
+    if len(response.get("choices") or []) != 1:
+        return None
+    return response
 
 
 def _hermes_calls(task: Path, session: dict):
@@ -143,7 +185,7 @@ def _hermes_calls(task: Path, session: dict):
         req, res = row["req"], row["res"]
         if req.get("model") != session.get("model") or not req.get("messages"):
             continue
-        if row["path"].endswith("/messages"):
+        if row["path"].split("?")[0].endswith("/messages"):
             # Anthropic 的原始响应不是 Hermes SDK 返回的 Chat 对象，只回填可核对的用量。
             parts = res.get("chunks") or []
             ids = tuple(c["content_block"]["id"] for c in parts
@@ -155,43 +197,12 @@ def _hermes_calls(task: Path, session: dict):
                           "completion_tokens": usage["output_tokens"]}
                 if "cache_read_input_tokens" in usage:
                     tokens["prompt_tokens_details"] = {"cached_tokens": cached}
-                calls[ids] = None if ids in calls else (None, None, tokens)
+                calls[ids] = None if ids in calls else (None, None, None, tokens)
             continue
         if not row["path"].endswith("/completions"):
             continue
-        response = res.get("json") or {}
-        if res.get("chunks"):
-            # SSE 的工具参数和思考文本可能跨多个 delta，不能取最后一个块。
-            msg, tools, finish = {}, {}, None
-            for part in res["chunks"]:
-                for field in ("id", "model", "created", "system_fingerprint", "usage"):
-                    if field in part and (field != "usage" or part[field]):
-                        response[field] = part[field]
-                if part.get("object") == "chat.completion.chunk":
-                    response["object"] = "chat.completion"
-                for choice in part.get("choices") or []:
-                    if choice.get("index") != 0:
-                        continue
-                    finish = choice.get("finish_reason") or finish
-                    delta = choice.get("delta") or {}
-                    if delta.get("role"):
-                        msg["role"] = delta["role"]
-                    for field in ("content", "reasoning_content", "reasoning"):
-                        if delta.get(field) is not None:
-                            msg[field] = msg.get(field, "") + delta[field]
-                    # 同一轮可并行调用多个工具，按 index 合并各自的名称和参数片段。
-                    for call in delta.get("tool_calls") or []:
-                        tool = tools.setdefault(call["index"], {"function": {}})
-                        tool.update({k: call[k] for k in ("id", "type") if call.get(k)})
-                        for k, v in (call.get("function") or {}).items():
-                            if v:
-                                tool["function"][k] = tool["function"].get(k, "") + v
-            if not finish:
-                continue
-            if tools:
-                msg["tool_calls"] = [tools[i] for i in sorted(tools)]
-            response["choices"] = [{"index": 0, "message": msg, "finish_reason": finish}]
-        if len(response.get("choices") or []) != 1:
+        response = _chat_response(res)
+        if not response:
             continue
         msg = response["choices"][0]["message"]
         key = tuple(t["id"] for t in msg.get("tool_calls") or []) or msg.get("content")
@@ -203,12 +214,12 @@ def _hermes_calls(task: Path, session: dict):
             for m in req["messages"]
         ):
             continue
-        calls[key] = None if key in calls else (row.get("ts"), req, response)
+        calls[key] = None if key in calls else (row.get("id"), row.get("ts"), req, response)
     return calls
 
 
-def _hermes(task: Path, path: Path):
-    """以会话文件为准排列消息，仅用 SQLite 补时间、用已匹配的代理记录还原调用。"""
+def _hermes(task: Path, path: Path, captured: list):
+    """会话快照可能只有首轮或末轮。用同一会话的数据库还原历史，用实际请求确定每个训练窗口。"""
     session = json.loads(path.read_bytes())
     sid = session["session_id"]
     profile = path.parents[1]
@@ -219,7 +230,19 @@ def _hermes(task: Path, path: Path):
             if any(f"[{sid}]" in line and "context compression started" in line.lower() for line in stream):
                 reason = "上下文已压缩"
 
-    # 数据库可能还含有已压缩的历史。只使用能唯一定位到原消息的落盘时间。
+    # 评审轨迹只用来核对问答，不从评分文本、摘要或模拟用户的请求补写模型消息。
+    histories = []
+    for file in (task / "logs/trajectories").glob("*/*.json"):
+        try:
+            history = json.loads(file.read_bytes())
+        except (OSError, ValueError):
+            reason = "无法核对实际问答"
+            continue
+        if history.get("agent_name") == profile.name and history.get("turns"):
+            histories.append(history)
+    turns = histories[0]["turns"] if len(histories) == 1 else []
+    messages = session["messages"]
+    calls = _hermes_calls(task, session)
     times = {}
     zone = None
     db_path = profile / "state.db"
@@ -237,16 +260,89 @@ def _hermes(task: Path, path: Path):
                     if abs(delta - offset) < 60 and abs(offset) <= 14 * 3600:
                         zone = timezone(timedelta(seconds=offset))
             columns = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
-            if {"session_id", "role", "content", "tool_call_id", "tool_calls", "timestamp"} <= columns:
+            if ((len(turns) > 1 or reason == "上下文已压缩")
+                    and {"id", "session_id", "role", "content", "tool_call_id", "tool_calls", "timestamp"} <= columns):
+                db.row_factory = sqlite3.Row
+                recovered, seen = [], set()
+                timeline, users, results = [], [], {}
+                questions = {t["user_input"] for t in turns}
+                # 压缩会重复写入旧消息，工具结果还可能变成缩略版。第一份必须与首次实际回放互证。
+                replay = {}
+                for call in calls.values():
+                    if call and call[2]:
+                        for msg in call[2]["messages"]:
+                            if msg.get("role") == "tool":
+                                replay.setdefault(msg.get("tool_call_id"), msg.get("content"))
+                for row in db.execute("SELECT * FROM messages WHERE session_id=? ORDER BY id", (sid,)):
+                    m = {k: row[k] for k in ("role", "content", "tool_call_id", "tool_calls", "tool_name",
+                         "reasoning", "reasoning_content", "finish_reason") if k in columns and row[k] is not None}
+                    if "tool_calls" in m:
+                        m["tool_calls"] = json.loads(m["tool_calls"])
+                    role, text = m["role"], m.get("content", "")
+                    key = m.get("tool_call_id") or tuple(t["id"] for t in m.get("tool_calls") or []) or text
+                    if role == "assistant" and text.startswith("[CONTEXT COMPACTION — REFERENCE ONLY]") and not calls.get(key):
+                        continue
+                    if role != "user" or text in questions:
+                        if (role, key) in seen:
+                            continue
+                        seen.add((role, key))
+                    m["_timestamp"] = row["timestamp"]
+                    recovered.append(m)
+                    if role == "tool":
+                        results[key] = m
+                        if replay.get(key) != text:
+                            reason = "工具结果无法与实际请求核对"
+                    elif role == "user":
+                        users.append(m)
+                    elif role == "assistant":
+                        call = calls.get(key)
+                        if call and call[2] and re.fullmatch(r"\d{17}", str(call[1])):
+                            timeline.append((str(call[1]), call[2]["messages"], m))
+                        else:
+                            reason = "历史消息没有唯一匹配的代理请求"
+                if recovered:
+                    messages = recovered
+                # Hermes 的验证提示和前一条回复可能延迟落盘。按请求发出顺序排列回复，
+                # 将每条用户消息放在第一次实际携带它的请求前，工具结果仍紧跟原调用。
+                if timeline and reason in (None, "上下文已压缩"):
+                    ordered = []
+                    for stamp, prompt, reply in sorted(timeline, key=lambda t: t[0]):
+                        for item in prompt:
+                            if users and item["role"] == "user" and item.get("content") == users[0]["content"]:
+                                user = users.pop(0)
+                                # 验证提示有时和上一条回复一起补写，落盘时刻已晚于携带它的请求。
+                                if zone and user["_timestamp"] and datetime.fromtimestamp(
+                                    user["_timestamp"], zone
+                                ).strftime("%Y%m%d%H%M%S%f")[:17] > stamp:
+                                    user.pop("_timestamp")
+                                ordered.append(user)
+                        ordered.append(reply)
+                        ordered.extend(results[t["id"]] for t in reply.get("tool_calls") or [] if t["id"] in results)
+                    if len(ordered) == len(recovered) and not users:
+                        messages = ordered
+                    else:
+                        reason = "无法核对历史消息的先后顺序"
+            elif {"session_id", "role", "content", "tool_call_id", "tool_calls", "timestamp"} <= columns:
                 for role, text, tid, tools, ts in db.execute(
                     "SELECT role,content,tool_call_id,tool_calls,timestamp FROM messages WHERE session_id=?", (sid,)
                 ):
                     key = role, tid or tuple(t["id"] for t in json.loads(tools or "[]") or []) or text
                     times[key] = None if key in times else ts
 
+    if len(histories) > 1:
+        reason = "无法唯一关联多份评审轨迹"
+    elif turns:
+        # 顺序核对每轮输入及结尾回复，允许中间穿插工具消息、框架提示。
+        remaining = iter(messages)
+        for turn in turns:
+            if not all(any(m["role"] == role and m.get("content") == turn[field] for m in remaining)
+                       for role, field in (("user", "user_input"), ("assistant", "agent_content"))):
+                reason = "会话未覆盖全部实际问答"
+                break
+        if histories[0].get("outcome") == "failed":
+            reason = "任务执行失败"
     events = []
-    calls = _hermes_calls(task, session)
-    for m in session["messages"]:
+    for m in messages:
         msg = {k: v for k, v in m.items() if not k.startswith("_")}
         role = msg["role"]
         if role == "tool" and msg.get("tool_name") == msg.get("name"):
@@ -255,7 +351,7 @@ def _hermes(task: Path, path: Path):
         # 多模态内容可能是列表，不能用作关联键，仍保留原始消息。
         can_match = isinstance(key, (tuple, str))
         event = {"type": "message", "message": msg}
-        ts = times.get((role, key)) if can_match else None
+        ts = m.get("_timestamp") or (times.get((role, key)) if can_match else None)
         if ts:
             event["timestamp"] = datetime.fromtimestamp(ts, timezone.utc).isoformat()
         if role == "assistant":
@@ -263,19 +359,26 @@ def _hermes(task: Path, path: Path):
             if "finish_reason" in msg:
                 event["finish_reason"] = msg.pop("finish_reason")
             # Anthropic 分支只返回用量，不能用它拼出 Chat 请求和响应。
-            if call and call[1] is None:
-                event["usage"] = call[2]
+            if call and call[2] is None:
+                event["usage"] = call[3]
             elif call:
-                stamp, req, response = call
+                call_id, stamp, req, response = call
                 choice = response["choices"][0]
+                if len(turns) > 1 or reason == "上下文已压缩":
+                    if choice.get("finish_reason") not in {"stop", "tool_calls"}:
+                        reason = "模型响应未正常结束"
+                    else:
+                        captured.append((call_id, req, choice["message"], False, None))
                 if "content" in msg:
                     choice["message"].setdefault("content", msg["content"])
                 request = {k: req[k] for k in ("messages", "tools", "model", "reasoning_effort", "enable_thinking")
                            if k in req}
                 if zone and re.fullmatch(r"\d{17}", str(stamp)):
                     sent = datetime.strptime(str(stamp), "%Y%m%d%H%M%S%f").replace(tzinfo=zone)
-                    # 只保留回复落盘前 15 分钟内的请求时间，避免时区误判造成时间倒序。
-                    if ts and 0 <= ts - sent.timestamp() < 900:
+                    # 延迟写入的数据库时间不代表回复时间，保留已核实的请求时间，不猜测结束时间。
+                    if ts and ts - sent.timestamp() >= 900:
+                        event.pop("timestamp", None)
+                    if ts and ts >= sent.timestamp():
                         request["timestamp"] = sent.astimezone(timezone.utc).isoformat()
                 events.append({"type": "request", **request})
                 result = {"type": "response", "response": response}
@@ -291,6 +394,8 @@ def _hermes(task: Path, path: Path):
         context = [{"role": "system", "content": session["system_prompt"]}] if session.get("system_prompt") else []
         events.insert(0, {"type": "request", "model": session.get("model"), "tools": session.get("tools") or [],
                           "messages": context})
+    if len(turns) > 1 and not captured and not reason:
+        reason = "多轮会话缺少真实请求"
     return hermes_events_to_actf(events), session.get("model") or "unknown", reason, events
 
 
@@ -417,12 +522,12 @@ def _taichu(path: Path):
     return actf, model, reason, path
 
 
-def _convert(task: Path, kind: str, path: Path, sid: str, tmp: Path):
+def _convert(task: Path, kind: str, path: Path, sid: str, tmp: Path, captured: list):
     """返回 ACTF、模型名、跳过 SFT 的原因和轨迹来源（文件路径或还原后的事件列表）。"""
     if kind == "openclaw":
         return _openclaw(task, path, sid, tmp)
     if kind == "hermes":
-        return _hermes(task, path)
+        return _hermes(task, path, captured)
     if kind == "dsh":
         return _dsh(task, path)
     if kind == "taichu":
@@ -479,6 +584,99 @@ def _convert(task: Path, kind: str, path: Path, sid: str, tmp: Path):
     elif "turn_aborted" in events:
         reason = "会话中断"
     return actf, model, reason, path
+
+
+def _segment_calls(task, trace, steps, kind):
+    """按主会话响应 ID 读取真实请求。流式处理，避免同时载入所有带图片的请求。"""
+    ids = []
+    if kind == "claude-code":
+        if any(s["extra"].get("is_sidechain") or s["extra"].get("model") == "<synthetic>" for s in steps):
+            raise SFTConversionError("Claude 主会话混入子会话或非模型回复")
+        ids = [s["extra"]["message_id"] for s in steps]
+    # 以原生事件顺序定位压缩后的首条回复，避免将代理本地时间与会话 UTC 时间直接比较。
+    boundaries, cwd, boundary = {}, {}, None
+    for event in read_jsonl(trace):
+        if event.get("isSidechain"):
+            continue
+        if kind == "openclaw":
+            msg = event.get("message") or {}
+            if event.get("type") == "compaction":
+                boundary = event["id"]
+            elif msg.get("role") == "assistant" and msg.get("responseId"):
+                ids.append(msg["responseId"])
+                if boundary:
+                    boundaries[ids[-1]] = boundary
+                    boundary = None
+        elif kind == "dsh":
+            native = event.get("payload", {}).get("event", {})
+            if native.get("type") == "assistant/message":
+                ids.append(native["data"]["message"]["source"]["replayState"]["response"]["responseId"])
+        elif event.get("subtype") == "compact_boundary":
+            boundary = event["uuid"]
+        elif event.get("type") == "assistant" and event["message"].get("id"):
+            rid = event["message"]["id"]
+            cwd[rid] = event.get("cwd")
+            if boundary:
+                boundaries[rid] = boundary
+                boundary = None
+    if len(ids) != len(steps) or len(set(ids)) != len(ids) or not all(ids):
+        raise SFTConversionError("主会话响应 ID 无法逐步匹配")
+    for i, row in enumerate(_proxy_rows(task, set(ids))):
+        if i >= len(ids):
+            raise SFTConversionError("主会话响应 ID 重复")
+        res = row["res"]
+        if row["path"].split("?")[0].endswith("/completions"):
+            response = _chat_response(res)
+            if not response or response.get("id") != ids[i] or response["choices"][0].get("finish_reason") not in {"stop", "tool_calls"}:
+                raise SFTConversionError(f"第 {i+1} 步 Chat 响应不完整或顺序不符")
+            yield row["id"], row["req"], response["choices"][0]["message"], False, boundaries.get(ids[i])
+            continue
+        if not row["path"].split("?")[0].endswith("/messages"):
+            raise SFTConversionError("无法验证该协议的分段请求")
+        reply = res.get("json") or {}
+        if res.get("chunks"):
+            blocks, args, complete = {}, {}, False
+            for chunk in res["chunks"]:
+                kind, index = chunk.get("type"), chunk.get("index")
+                if kind == "message_start":
+                    reply = dict(chunk["message"])
+                elif kind == "content_block_start":
+                    blocks[index] = dict(chunk["content_block"])
+                elif kind == "content_block_delta":
+                    delta = chunk["delta"]
+                    if "partial_json" in delta:
+                        args[index] = args.get(index, "") + delta["partial_json"]
+                    for key in ("text", "thinking"):
+                        if key in delta:
+                            blocks[index][key] = blocks[index].get(key, "") + delta[key]
+                elif kind == "message_delta":
+                    reply.update(chunk["delta"])
+                elif kind == "message_stop":
+                    complete = True
+            if not complete:
+                raise SFTConversionError("Anthropic 代理响应没有完整结束")
+            for index, raw in args.items():
+                if raw:
+                    blocks[index]["input"] = json.loads(raw)
+            reply["content"] = [blocks[j] for j in sorted(blocks)]
+        if (reply.get("id") != ids[i]
+                or reply.get("stop_reason") not in {"end_turn", "tool_use", "stop_sequence"}):
+            raise SFTConversionError(f"第 {i+1} 步 Anthropic 响应顺序或结束状态异常")
+        # Claude Code 落盘时会省略切换到当前目录的 cd。只有原始命令与落盘命令能精确互证时
+        # 才恢复模型实际输出的参数；原始 trace.jsonl 不变，其他差异仍交给分段校验拒绝。
+        directory = cwd.get(ids[i])
+        if directory:
+            tools = {b["id"]: b for b in reply["content"] if b["type"] == "tool_use" and b["name"] == "Bash"}
+            for tool in steps[i]["assistant_content"]["tool_calls"]:
+                if tool["name"] != "Bash" or tool["id"] not in tools:
+                    continue
+                raw = tools[tool["id"]]["input"].get("command")
+                recorded = tool["arguments"].get("command")
+                if isinstance(raw, str) and raw != recorded and re.sub(
+                    r"(^|; )cd " + re.escape(directory) + r" && ", r"\1", raw, count=1
+                ) == recorded:
+                    tool["arguments"]["command"] = raw
+        yield row["id"], row["req"], reply, True, boundaries.get(ids[i])
 
 
 def _sessions(stats: dict):
@@ -540,11 +738,13 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
         return
 
     sfts = []
+    segments = []
     written = 0
     for i, (path, sid) in enumerate(paths):
         try:
             with TemporaryDirectory(prefix="roller-") as temp:
-                actf, model, reason, trace = _convert(task, kind, path, sid, Path(temp))
+                captured = []
+                actf, model, reason, trace = _convert(task, kind, path, sid, Path(temp), captured)
                 # 单会话直接展示在 roller/ 下，多会话按模型和会话分目录，避免同名覆盖。
                 sample = output
                 if len(paths) > 1:
@@ -560,19 +760,38 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
             steps = actf["steps"]
             if not steps and kind != "pi":
                 raise ValueError("缺少有效的 Assistant 消息")
+            # 有效轨迹不一定适合训练。缺少上下文或最后一轮仍在等工具结果时保留 ACTF。
+            windows = []
+            if reason in (None, "上下文已压缩") and steps and (
+                steps[-1]["assistant_content"].get("tool_calls")
+                or steps[-1]["metric"].get("stop_reason") in {"error", "aborted", "length", "max_tokens"}
+            ):
+                reason = "会话未正常收尾"
+            try:
+                if reason == "上下文已压缩" and kind in {"claude-code", "openclaw", "dsh"}:
+                    captured = _segment_calls(task, sample / "trace.jsonl", steps, kind)
+                if captured and reason in (None, "上下文已压缩"):
+                    windows = build_segments(steps, captured)
+                    if len(windows) == 1 and not reason:
+                        windows = []
+                    reason = None
+                if not reason and not windows:
+                    sft = actf_to_sft(actf)
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
+                reason = f"SFT 校验失败：{exc}"
             atomic_write_json(sample / "trace_ACTF.json", actf)
             written += 1
-            # 有效轨迹不一定适合训练。缺少上下文或最后一轮仍在等工具结果时保留 ACTF。
-            if not reason:
-                try:
-                    sft = actf_to_sft(actf)
-                except ValueError as exc:
-                    reason = str(exc)
-            if not reason and (steps[-1]["assistant_content"].get("tool_calls") or
-                               steps[-1]["metric"].get("stop_reason") in {"error", "aborted", "length", "max_tokens"}):
-                reason = "会话未正常收尾"
             if reason:
                 print(f"{path} 跳过 SFT：{reason}", file=sys.stderr)
+            elif windows:
+                for meta, record in windows:
+                    atomic_write_json(sample / meta["path"], record)
+                    segments.append((sample / meta["path"], {
+                        "task_id": stats["task"], "model": model, "model_label": model, "harness": stats["harness"],
+                        "sample": sample.relative_to(output).as_posix(), "sample_index": i,
+                        "bench": None, "category": None, "score": None, "score_key": None,
+                        "segment": meta["path"], "window_index": meta["window_index"],
+                    }))
             else:
                 atomic_write_json(sample / "trace_SFT.json", sft)
                 sfts.append(sample / "trace_SFT.json")
@@ -601,7 +820,8 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
             "trajectory": {
                 "raw": "trace.jsonl", "raw_schema": _RAW_SCHEMAS.get(kind),
                 "actf": "trace_ACTF.json", "actf_schema": actf.get("schema_version"),
-                "sft": None if reason else "trace_SFT.json",
+                "sft": None if reason or windows else "trace_SFT.json",
+                **({"sft_segments": [meta for meta, _ in windows]} if windows else {}),
             },
             "runtime": runtime, "provenance": {"import": {"source_path": str(path)}},
         }
@@ -615,8 +835,15 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
         # Hive 仍从 logs/ 读取原件。另存同一份统计，单独下载 roller/ 时也能查看。
         try:
             atomic_write_json(output / "traj_stats_result.json", stats)
+            # Hive 评分按轮记录，首轮可能没有分数。完整保留失败轮和评审依据。
+            reviews = task / "logs/evaluator_use.log"
+            if reviews.is_file() and reviews.stat().st_size:
+                shutil.copyfile(reviews, output / reviews.name)
         except OSError as exc:
-            print(f"[roller] 写入任务统计副本失败：{exc}", file=sys.stderr)
+            print(f"[roller] 写入统计或评分副本失败：{exc}", file=sys.stderr)
+        if segments:
+            write_jsonl(output / "sft_segments.jsonl", (json.loads(p.read_bytes()) for p, _ in segments))
+            write_jsonl(output / "sft_segments_index.jsonl", (index for _, index in segments))
         # Pi 等没有普通训练样本的情况，保留空的汇总文件。
         write_jsonl(output / "sft.jsonl", (json.loads(p.read_bytes()) for p in sfts))
-    print(f"[roller] 会话 {len(paths)}，ACTF {written}，SFT {len(sfts)}，转换失败 {len(paths) - written}")
+    print(f"[roller] 会话 {len(paths)}，ACTF {written}，SFT {len(sfts)}，分段 {len(segments)}，转换失败 {len(paths) - written}")
