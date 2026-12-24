@@ -1,71 +1,232 @@
 # 模型 API 转发网关
 
-网关部署在 Agent 或其他 API 客户端与模型供应商之间。它根据客户端连接的监听地址选择供应商，转发模型请求并记录请求、响应和会话标识。转发与统计直接沿用 llm-proxy-lite 的两个 Python 文件，适配多供应商配置和小时日志。[上游 app.py](https://github.com/zhengnianzu/llm-proxy-lite/blob/f88838f991d19676550718b06c87979fb22a458c/app.py) · [上游统计脚本](https://github.com/zhengnianzu/llm-proxy-lite/blob/f88838f991d19676550718b06c87979fb22a458c/print_stats_summary.py)
+网关转发模型请求，记录轨迹和 Token 用量。默认关闭拒采。
 
-## 配置与启动
-
-编辑网关目录中的 [proxy_config.json](proxy_config.json)。顶层键是供应商名称，会写入日志的 `provider` 字段。
-
-| 字段 | 格式 |
+| 你要做什么 | 从哪里开始 |
 | --- | --- |
-| `local_ip` | 网关监听的主机和端口，例如 `127.0.0.1:5001`。 |
-| `target_ip` | 以 `http://` 或 `https://` 开头的上游基础地址，可包含端口和路径前缀，末尾省去 `/`。例如 `https://api.deepseek.com/anthropic`。 |
+| 在 Hive 跑任务 | 开启本地代理（`proxy_enable=true`）。Hive 自动配置和启动网关 |
+| 检测并重采异常输出 | [编写拒采脚本](#编写拒采脚本) |
+| 自己启动网关 | [本地启动](#本地启动) |
+| 核对请求次数和 Token | [日志与统计](#日志与统计) |
 
-安装项目依赖后，从项目根目录启动。网关启动时绑定所有配置的监听地址，配置校验或任一端口绑定失败时退出并报告原因。
+## 编写拒采脚本
+
+启用后，网关只对 HTTP 200 且无错误的完整回复调用一次 `check(request, response)`。检查只用本地规则。只有实际丢弃的候选对客户端不可见。次数用完时返回最后一轮，包括其中的工具调用。已完成的步骤不会重跑。
+
+```text
+默认允许重新采样 3 次，首次生成单独计算
+
+第 1 步   未命中                       → 返回第 1 轮
+第 2 步   命中 → 命中 → 命中 → 未命中  → 正常返回第 4 轮
+第 3 步   命中 → 命中 → 命中 → 命中    → 耗尽放行第 4 轮
+第 4 步   重采额度重新计算
+```
+
+### 1. 启用
+
+把 [reject_rule_example.py](reject_rule_example.py) 复制为 `reject_rule.py`，保留辅助函数，按需替换 `check`。网关会执行脚本，脚本可读取完整对话，只使用可信代码。
+
+**Hive 推荐配置**　将规则脚本和原有行为约束放在同一个 Agent 目录。以下是 OBS 桶内的示例结构。
+
+```text
+demo/v1/
+├── agents/
+│   ├── AGENTS.md           # 原有行为约束，可选
+│   └── reject_rule.py      # 网关读取的规则
+└── task_configs/
+    └── task_01.json
+```
+
+| 新建任务实例 | 填写内容 |
+| --- | --- |
+| OBS配置 → Agent 目录 | `demo/v1/agents`，已有目录保持原值 |
+| OBS配置 → 用户Config目录 | `demo/v1/task_configs` |
+| 环境变量配置 → 自定义环境变量 | 变量名 `REJECT_RULE_PATH`，值 `agents/reject_rule.py` |
+| 高级配置 → 启动本地代理 | 开启，选择支持 `REJECT_RULE_PATH` 的代码版本 |
+
+Hive 下载整个 Agent 目录到沙箱的任务代码根目录。环境变量只填**下载后的相对文件路径**，省略 OBS 桶名和批次前缀。例如原目录是 `demo/v1/prompts`，就填 `prompts/reject_rule.py`。保留题目 JSON 的 `input_dir.agent_dir` 和 `agents[].config`，无需把 Python 脚本加入行为约束或技能列表。
+
+通过 API 创建实例时，将以下字段合入请求体，保留已有的其他环境变量。
+
+```json
+{
+  "proxy_enable": true,
+  "agent_dir": "demo/v1/agents",
+  "extra_envs": [
+    {"name": "REJECT_RULE_PATH", "value": "agents/reject_rule.py"}
+  ]
+}
+```
+
+**加载顺序**　指定 `REJECT_RULE_PATH` 时只加载该文件。路径越界、文件缺失或缺少 `check` 函数时网关启动报错。未指定或留空时仅加载原有的 `llm_proxy_lite/reject_rule.py`，兼容随代码包下发和旧版 OBS 配置。该文件也不存在时关闭拒采，`agents/` 中的脚本不会自动执行。
+
+### 2. 写判断条件
+
+使用同步函数，返回 Python 布尔值。修改脚本后需启动新网关。
+
+| 接口 | 含义 |
+| --- | --- |
+| `True` | 请求重采当前步骤。有剩余额度时丢弃本轮并再次请求，否则返回本轮 |
+| `False` | 放行候选。只有工具调用时正文可能为空 |
+| `request` | 发给模型的请求体副本。Messages 和 Chat 的历史在 `messages`，Responses 通常用 `input` |
+| `response` | 完整响应字节。非流式为 JSON，流式为 SSE |
+| `response_text(request, response)` | 拼接本次候选的正文，跳过历史消息、思考和工具参数 |
+| `response_events(request, response)` | 逐个读取 JSON 对象。模板按每行 `data:` 一个 JSON 对象解析 SSE |
+
+**示例 A　拦截循环重复和未替换的占位符**
+
+```python
+def check(request: dict, response: bytes) -> bool:
+    text = response_text(request, response)
+    # “春风吹过山谷”连续三遍放行，四遍拒绝。只检查末尾 6～128 个字符的重复单元。
+    return has_repeated_suffix(text, times=4) or "{{待填写}}" in text
+```
+
+**示例 B　拦截清单外的订单号**
+
+```python
+import re
+
+def check(request: dict, response: bytes) -> bool:
+    # 本任务的已知订单清单。ORD-102 放行，ORD-999 拒绝。
+    valid = {"ORD-101", "ORD-102"}
+    text = response_text(request, response)
+    return any(code not in valid for code in re.findall(r"ORD-[0-9]+", text))
+```
+
+**示例 C　对指定工具请求重采（Anthropic Messages）**
+
+以下示例按工具名称匹配。最后一轮仍可能执行该工具。需要禁止某项操作时，请使用工具权限控制。
+
+```python
+def check(request: dict, response: bytes) -> bool:
+    for event in response_events(request, response):
+        # 非流式从 content 取工具块，流式从开始事件取。
+        blocks = event.get("content") or []
+        if event.get("type") == "content_block_start":
+            blocks = [event["content_block"]]
+        for block in blocks:
+            if block.get("type") == "tool_use" and block.get("name", "").lower() in {"write", "edit"}:
+                return True
+    return False
+```
+
+### 3. 离线自测
+
+进入 `llm_proxy_lite` 目录，在 Python 中运行。下面的样本匹配默认规则和示例 A。
+
+```python
+import json
+from reject_rule import check
+
+phrase = "春风吹过山谷"
+
+# 普通响应里有三遍正文，预期放行。
+plain = json.dumps({"content": [{"type": "text", "text": phrase * 3}]}).encode()
+assert check({"stream": False}, plain) is False
+
+# 四个 SSE 片段拼成四遍正文，预期拒绝。
+event = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": phrase}}
+chunk = b"data: " + json.dumps(event).encode() + b"\n\n"
+assert check({"stream": True}, chunk * 4) is True
+print("自测通过")
+```
+
+### 4. 配置与排查
+
+| 关注点 | 行为 |
+| --- | --- |
+| 重复阈值 | `times=4` 表示正文末尾连续重复四遍时拒绝，与重采次数无关 |
+| 重采上限 | 网关环境变量 `REJECT_MAX_RESAMPLES` 默认 3，可设 0～19。设为 0 时直接返回首次结果。首次请求、重采和网络重试合计最多 20 次 |
+| 流式首包 | 开启规则后先收完整个候选，再把选中的 SSE 发给客户端。关闭时沿用原有转发方式 |
+| 拒采耗尽 | 最后一轮仍命中规则且无法再试时，原样返回本轮并记录 `reject_fallback=true`。后续请求互不影响 |
+| 错误处理 | 脚本抛出异常或返回非布尔值时，网关在交付正文或 SSE 首块前返回 HTTP 422。客户端识别到 `rejection_sampling_error` 后直接报错，跳过 API 恢复探测和重发 |
+| Token | `logs_proxy/proxy_summary.txt` 的总量已包含拒采。模型未返回完整用量时，索引中的 `usage_missing` 记录缺失次数 |
+
+假设每轮输入 100、输出 9，四轮都命中规则。前三轮丢弃，第四轮返回。下表节选自 `logs_proxy/proxy_summary.txt`，成功用量已经包含前三轮。
+
+```text
++----------------------+-------------------------+
+| 调用与用量           | 逐步拒采                |
++----------------------+-------------------------+
+| 成功调用次数: 1      | 采样次数: 4             |
+| 失败调用次数: 0      | 拒绝采样次数: 3         |
+| 总输入 Tokens: 400   | 拒采率: 75.00%          |
+| 总输出 Tokens: 36    | 耗尽放行次数: 1         |
+| 总 Tokens: 436       | 拒采 Token 占比: 75.00% |
+| 总缓存读取 Tokens: 0 |                         |
+| 总缓存写入 Tokens: 0 |                         |
++----------------------+-------------------------+
+
++----------+-------------+-------------+-------------+
+| 用量分类 | 输入 Tokens | 输出 Tokens | 合计 Tokens |
++----------+-------------+-------------+-------------+
+| 成功     |         400 |          36 |         436 |
+| 失败     |           0 |           0 |           0 |
+| 其中拒采 |         300 |          27 |         327 |
+| 非拒采   |         100 |           9 |         109 |
++----------+-------------+-------------+-------------+
+```
+
+## 本地启动
+
+编辑 [proxy_config.json](proxy_config.json)，将 `target_ip` 替换为模型服务的基础地址。每个服务使用独立的监听端口。示例中的 `demo` 会写入日志的 `provider` 字段。
+
+```json
+{
+  "demo": {
+    "local_ip": "127.0.0.1:5001",
+    "target_ip": "https://model.example.com"
+  }
+}
+```
+
+安装项目依赖后，在项目根目录运行以下命令。客户端改用本地地址，按协议保留请求路径，例如 `http://127.0.0.1:5001/v1/messages` 会转发到 `https://model.example.com/v1/messages`。
 
 ```bash
 python llm_proxy_lite/app.py --config llm_proxy_lite/proxy_config.json
 ```
 
-## 请求如何经过网关
+## 转发与协议
 
-1. **选上游。** 网关按监听地址匹配供应商，将 `target_ip` 与客户端的原始路径和查询参数直接拼接。例如，上游配置为 `https://api.deepseek.com/anthropic` 时，客户端发往 `/v1/messages?beta=true` 的请求会转发到 `https://api.deepseek.com/anthropic/v1/messages?beta=true`。
-2. **确定会话。** 这是**沙箱内部网关**：整个沙箱（一个网关进程 = 一个沙箱）的所有请求统一使用一个会话标识，由启动参数 `--sandbox-id` 决定，缺省时在进程启动时随机生成一次，此后固定不变。网关会**覆盖**客户端自带的会话标识：写入请求体 `metadata.session_id`，同时在上游请求头注入 `session-id` / `x-session-id`，与 `X-Sandbox-Id` 取同一个值。被覆盖的客户端原值不会丢失——若它与沙箱标识不同，会改名保留到 `metadata.client_session_id`（客户端已显式提供该字段时不覆盖）。写进请求体是因为下游只把 `metadata` 落到日志里，仅打请求头不保证可见。
-3. **转发和返回。** 网关沿用 Lite 的鉴权方式，优先使用 `UPSTREAM_API_KEY`，其次从客户端请求读取凭据。模型路由按请求的 `stream` 字段选择普通或流式分支，并沿用各分支的重试与错误响应。
-4. **落盘。** Lite 路由直接调用同一个写入函数。普通响应在返回前写入，SSE 在原有生成器的 `finally` 中写入。每条请求对应一条正文和一条索引，HTTP 错误、非法 JSON 和客户端断开也记录。流中断时保留已读取的响应部分，日志会隐藏鉴权头和 Cookie 的值。[写入函数](app.py#L187)
+下表描述关闭拒采时的流式转发行为。开启后，三种协议都要先收齐本次回复再检查。
 
-同一个沙箱内的所有请求共用同一个 `session_id`，因此按 `session_id` 聚合时该沙箱的全部对话会归入同一条会话；日志中的 `id` 标识单次请求。
+| 接口 | 处理方式 |
+| --- | --- |
+| `POST /v1/messages` | Anthropic Messages。默认缓冲到 `message_start`，未收到起始事件可重试 |
+| `POST /v1/chat/completions`、`POST /chat/completions` | Chat Completions。流式逐块转发，按 `data:` 行解析用量 |
+| `POST /v1/responses` | Responses。透传 `response.*` 事件，读取 `response.usage` |
+| `GET /hi`、`GET /statistic` | 本地健康检查和用量统计 |
 
-## 协议处理
+- **路由**　转发时保留请求路径和查询参数。若客户端已发送 `/v1/messages`，基础地址末尾无需再加 `/v1`。
+- **鉴权**　优先使用 `UPSTREAM_API_KEY`，否则读取客户端凭据。
+- **会话**　同一沙箱共用 `--sandbox-id`，省略时启动生成。网关将其写入 `metadata.session_id` 和请求头 `session-id`、`x-session-id`、`X-Sandbox-Id`。客户端原标识不同时存入 `metadata.client_session_id`，已有值保留。
+- **网络重试**　普通请求遇到非 200 或连接异常时重试。流式请求遇到 406、429 或建连失败时重试，间隔 0.5 秒。网络故障最多尝试 3 次（含首次），丢弃候选不占用网络重试次数。客户端的非流式健康探测（`X-OpenClaw-Health-Probe: 1`）只转发一次，跳过拒采。
 
-| 请求 | 代码位置 | 转发和解析 |
-| --- | --- | --- |
-| `POST /v1/messages` | [Anthropic 路由](app.py#L266) | 沿用 Lite 的普通 JSON 转发和用量解析。SSE 在收到 `message_start` 时放行缓冲内容，之后逐块返回。遇到 `406`、`429`、连接建立前出错或流结束时缺少 `message_start`，沿用原有重试分支。 |
-| `POST /chat/completions` 或 `POST /v1/chat/completions` | [OpenAI 路由](app.py#L527) | 沿用 Lite 的普通 JSON 转发、SSE 逐块透传和 `data:` 行用量解析。SSE 在 `406`、`429` 或连接建立前出错时重试。 |
-| `POST /v1/responses` | [OpenAI 路由](app.py#L527) | 复用同一 OpenAI 处理函数，透传 `response.*` 事件并读取 `response.usage`。 |
-| 其他常用 HTTP 方法和路径 | [通用转发](app.py#L778) | 保留请求方法和原始响应字节。`GET /hi` 和 `GET /statistic` 在网关本地处理。 |
-
-两种模型路由的普通分支遇到非 `200` 响应或连接异常时重试。模型路由最多尝试 20 次，重试间隔为 0.5 秒。流式错误沿用 Lite 的响应格式。日志记录返回给客户端的 HTTP 状态和尝试次数，状态与上游不同时另记上游状态。
-
-## 日志文件与统计
+## 日志与统计
 
 ```text
-logs_proxy/traj/
-├── index.jsonl
-└── data/
-    ├── 2026111314.jsonl
-    └── 2026111315.jsonl
+logs_proxy/
+├── proxy_summary.txt        # Hive 任务结束时生成
+└── traj/
+    ├── index.jsonl          # 请求索引与用量
+    └── data/2026111314.jsonl  # 每小时一个文件，按请求到达时间命名
 ```
 
-数据文件按请求到达时的本地时间命名，格式为 `YYYYMMDDHH.jsonl`，有记录时才创建。索引持续追加。运行期间清空日志目录后，下一条请求落盘时会重新建立目录。
-
-每行都是 UTF-8 JSON 对象。以下是数据行和对应索引行的示例。
-
-```jsonl
-{"ts":"20261113145023000","id":"request-1","sandbox_id":"sandbox-1","session_id":"sandbox-1","provider":"gongyingshang1","protocol":"openai","method":"POST","path":"/v1/chat/completions","headers":{},"req":{"model":"demo","metadata":{"session_id":"sandbox-1"}},"res":{"headers":{"content-type":"application/json"},"status_code":429,"json":{"error":"rate limit"}}}
-```
-
-```jsonl
-{"ts":"20261113145023000","id":"request-1","sandbox_id":"sandbox-1","session_id":"sandbox-1","provider":"gongyingshang1","model":"demo","tok_in":0,"tok_out":0,"status_code":429,"success":false,"file":"data/2026111314.jsonl","offset":0,"length":350,"total_attempts":20}
-```
-
-| 位置 | 字段 |
+| 字段 | 用途 |
 | --- | --- |
-| 数据行 | `ts` 为本地时间，格式是 `YYYYMMDDHHmmssSSS`。`id` 为请求标识；`sandbox_id` 与 `session_id` 都是本沙箱的统一标识（同启动参数 `--sandbox-id`）。`provider`、`protocol`、`method` 和 `path` 记录供应商、协议、请求方法和含查询参数的路径。`headers` 和 `req` 保存客户端请求（`req.metadata.session_id` 已被网关覆盖为沙箱标识），`res` 保存响应状态、头部、响应内容和可用的 SSE 事件。 |
-| 索引行 | `file` 相对于 `logs_proxy/traj/`，`offset` 是起始字节，`length` 是包括换行的字节长度。`model`、`tok_in`、`tok_out` 和 `success` 支持按模型和状态汇总。模型请求进入转发逻辑后，`total_attempts` 记录实际尝试次数。 |
+| `id`、`session_id`、`provider` | 定位单次请求、沙箱和供应商 |
+| `file`、`offset`、`length` | 从 `traj/` 下的文件按字节位置读取对应正文，长度包含换行符 |
+| `req`、`res` | 请求与响应，流式响应含已读取的事件。只保留交付的候选正文。分享前请对请求头和正文脱敏 |
+| `total_attempts`、`reject_count` | 实际请求模型的次数和丢弃候选的次数。未丢弃时省略 `reject_count` |
+| `reject_fallback` | 仅在耗尽放行时记录。最后一轮计入正常返回，Token 只统计一次 |
+| `tok_in`、`tok_out` | 已计入拒采用量。拒采明细为 `reject_tok_in`、`reject_tok_out` |
+| `tok_cache_read`、`tok_cache_write` | 缓存读取和写入用量，包含已丢弃候选的缓存用量 |
 
-网关将 `logs_proxy/traj/` 写在启动时的工作目录下。运行统计脚本前，先切换到启动网关时所在的目录，即使使用脚本的绝对路径也是如此。以下命令适用于从项目根目录启动的情况。也可访问网关监听地址的 `/statistic`。统计脚本支持按模型、日期和成败筛选，也能读取 Lite 旧版索引。
+每个请求只写一条索引。丢弃候选后若请求最终失败，拒采用量并入该失败记录。Hive 对失败请求只汇总输入 Token，完整输出用量可查看网关索引或统计摘要。
+
+在网关启动目录运行统计脚本，可按模型、日期和成败筛选。脚本兼容旧版索引。
 
 ```bash
-python llm_proxy_lite/print_stats_summary.py --date_start 2026-11-13 --status 全部
+python llm_proxy_lite/print_stats_summary.py --status 全部
 ```

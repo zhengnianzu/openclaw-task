@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import httpx
 from openai import OpenAI
 
-from src.api_health import api_error_status, api_wait_enabled, wait_for_api
+from src.api_health import api_error_status, api_wait_enabled, raise_for_rejection_error, wait_for_api
 from src.extract_harness_main_model import ModelConnection
 
 if TYPE_CHECKING:
@@ -171,6 +171,7 @@ class User_simulator:
                     messages=full_messages,
                 )
             except Exception as e:
+                raise_for_rejection_error(e)
                 if api_wait_enabled() and (status := api_error_status(e)):
                     # 模拟器可以单独配置模型。只重试本次模拟回复，不重新执行主任务。
                     base = str(self.client.base_url).rstrip("/")
