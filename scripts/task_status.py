@@ -509,6 +509,20 @@ def run_stats(config_file: Optional[str] = None, traj_stats_result: Optional[str
     result_path.parent.mkdir(parents=True, exist_ok=True)
     with open(result_path, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
+
+    # 复用上面由 harness_adapter 定位的主轨迹，转换结果随 logs/ 一起上传。
+    if result["harness"] in {"openclaw", "openclaw-tui", "hermes", "claude-code", "codex", "pi", "dsh", "taichu"}:
+        try:
+            from traj.export_roller import export_roller
+            export_roller(result, PROJECT_ROOT, result_path.parent / "roller")
+        except Exception as exc:
+            # 转换是附加产物，不能改变任务执行结果或掩盖原始异常。
+            print(f"[roller] 转换失败：{exc}")
+        try:
+            from traj.export_panguml import export_panguml
+            export_panguml(result, PROJECT_ROOT, result_path.parent / "panguml")
+        except Exception as exc:
+            print(f"[panguml] 转换失败：{exc}")
     return result_path
 
 
