@@ -79,6 +79,35 @@ ACTF      │  1  │  2–8   │  │  9   │  │ 10–11  │  │ 12–13 
 - **窗口分散在不同文件**。Claude Code #4199 的第 1、5 窗写入 `fold`，第 2～4 窗写入 `l1`。只打开 `converted.jsonl` 会看到空文件。
 - **异常回复**。`length`、`max_tokens`、`error`、`aborted` 对应的异常内容可能被后续成功回复掩盖。Claude Code 根据原始消息 ID 标记受影响的窗口。其他框架回退到 ACTF 时，异常内容所在的整个回退窗口归入 `truncated`。例如 #4221 的一条三窗会话保留了 2 个 `fold` 和 1 个 `truncated`。
 
+### 为什么有的命令只出现一次？
+
+看 #4229 时，先分清两个问题。**在哪里切窗**，取决于 Claude Code 的原生压缩标记。**窗口里保存哪条命令**，还要看它是本次要学习的回答，还是带给模型看的历史。
+
+第 1 步，模型发出的 Bash 命令带有 `cd`。Claude Code 写入会话、再发给模型时，省略了切换到当前目录的部分。下面只展示命令开头。
+
+```text
+Roller 分成两段
+├─ R1  第 1 步的回答    cd /home/ma-user/.claude/workspace && ls -la
+└─ R2  第 2 步的历史    ls -la
+
+PanguML 留在一窗
+└─ P1  第 1 步的回答    cd /home/ma-user/.claude/workspace && ls -la
+       后面直接接工具结果和下一步回答，不重复写这条命令
+```
+
+直接用 PanguML 转换脚本读取会话，会得到短命令。本项目的 [适配脚本](../export_panguml.py) 还会用通过分段校验的 Roller 轨迹核对模型原文，把带 `cd` 的命令写回**训练目标**。因此 P1 保留了模型的答案，但仅凭 P1 无法还原第 2 步看到的短命令。要核对这处差异，可以在查看器里对比 R1 和 R2。
+
+**如果中间刚好发生了压缩，就能看到两个版本。** 同一任务的第 9 步调用了检查脚本，第 10 步前发生了压缩。
+
+| 在查看器里选 | 同一次调用保存的命令 | 用途 |
+|---|---|---|
+| P2，`converted_fold.jsonl` 第 1 行 | `cd /home/ma-user/.claude/workspace && python3 check.py` | 第 9 步的训练目标 |
+| P3，`converted_fold.jsonl` 第 2 行 | `python3 check.py` | 第 10 步看到的历史，`weight: 0`，不重复训练 |
+
+P1 在 `converted_l1.jsonl` 第 1 行。切换「原版 / 评价版」时，上面的命令保持一致。两版都经过本项目的转换，评价版只额外提供可用的评审信息。
+
+这个例子适用于 Claude Code。其他七种框架已有 Roller 分段时，PanguML 直接复用这些分段。
+
 ## 一条记录里有哪些信息？
 
 每行有四个顶层字段。`messages` 保存对话，`tools` 列出模型可以使用的工具，`meta_info` 说明这段对话来自哪里，`version` 标明格式版本。
