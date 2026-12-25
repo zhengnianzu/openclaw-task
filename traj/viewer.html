@@ -657,10 +657,14 @@ async function addFiles(items) {
     const shared = info.sample_count > 1 || !!queries;
     if (shared) {
       const siblings = batch.filter(r => sampleRoot(r.dir) === sampleRoot(record.dir));
-      record.evaluations = record.evaluations.filter(e => {
+      // 先核对整份日志，再按会话分配评分。多轮评审共用一个首问，不能按行数推算会话数。
+      const main = record.evaluations.filter(e => !e.agent_name || e.agent_name === 'main');
+      const expected = new Set(main.map(e => str(e.query).trim()).filter(Boolean));
+      const missing = [...expected].filter(q => !siblings.some(r => r.queries?.has(q))).length;
+      if (missing) record.reviewWarning = '有 ' + missing + ' 个评审问题未匹配到已导入的 ACTF，请核对会话是否齐全。';
+      record.evaluations = main.filter(e => {
         const q = str(e.query).trim();
-        return (!e.agent_name || e.agent_name === 'main') && queries?.has(q) &&
-          !siblings.some(r => r !== record && r.queries?.has(q));
+        return queries?.has(q) && !siblings.some(r => r !== record && r.queries?.has(q));
       });
     }
     const {evaluations,hive} = record;
@@ -712,6 +716,16 @@ async function addFiles(items) {
     if (!b || extra || !!a.pg === !!b.pg) continue;
     a.peer = b;
     b.peer = a;
+  }
+  // 截断窗口没有评价副本。只引用已唯一配对的 Hive 会话评分，不写入窗口，也不把 0 当作缺失。
+  for (const r of catalog) {
+    if (!r.pg?.some(w => w.track === 'truncated')) continue;
+    const hive = r.peer?.scoreSource?.startsWith('Hive ') && Number.isFinite(r.peer.score) ? r.peer : null;
+    for (const w of r.pg) if (w.track === 'truncated') w.linkedReview = hive;
+    if (!r.pg.some(w => Number.isFinite(w.score))) {
+      r.score = hive?.score;
+      r.scoreSource = hive?.scoreSource || '';
+    }
   }
   if (bad) toast('有 ' + bad + ' 个附加信息文件无法读取，已跳过。');
   $('reset').hidden = false;
@@ -1080,7 +1094,7 @@ function showData(data) {
   if (pgWindow) {
     const score = pgReview(doc)?.completion, level = doc?.meta_info?.unique_info?.eval_result?.level;
     if (level) $('labels').append(pill('等级 '+level,'purple'));
-    $('labels').append(scoreChip({score:Number.isFinite(score) ? score : null,scoreSource:Number.isFinite(score) ? '完成度' : ''}));
+    $('labels').append(scoreChip(pgWindow.linkedReview || {score:Number.isFinite(score) ? score : null,scoreSource:Number.isFinite(score) ? '完成度' : ''}));
   } else if (r.bench || r.scoreSource) $('labels').append(scoreChip(r));
   if (r.status) $('labels').append(pill(r.imported ? '导入 · ' + r.status : r.status,tone(r)));
   $('name').title = $('name').textContent = r.title || r.name;
@@ -1143,7 +1157,7 @@ function showData(data) {
     pgWindow?.track === 'rules' ? '该记录命中过滤规则，未进入分类文件。' :
     pgWindow?.track === 'l1' ? 'l1 表示窗口末条回复未完，与评分等级无关。' : '';
   if (pgWindow) fileHint(r.pg.length === 1 ? chips.firstChild : $('samples'),$('path').textContent,pgHint || '选择当前会话中的其他窗口。');
-  $('notice').textContent = [warning,r.error,hint,pgWindow?.track !== 'l1' && pgHint,reason && '未生成训练样本，记录原因为 ' + pretty(reason)].filter(Boolean).join('　');
+  $('notice').textContent = [warning,r.error,(r.pg ? r.peer : r)?.reviewWarning,hint,pgWindow?.track !== 'l1' && pgHint,reason && '未生成训练样本，记录原因为 ' + pretty(reason)].filter(Boolean).join('　');
   $('notice').hidden = !$('notice').textContent;
   $('query').value = '';
   $('images').setAttribute('aria-pressed','false');
@@ -1543,7 +1557,9 @@ async function inspectTrace(panel,r,view) {
   const actf = roller?.files.find(f => f.format === 0);
   const raw = roller?.files.find(f => f.format === 3);
   const steps = actf ? array((source === actf ? doc : await readJSON(actf.file))?.steps) : [];
-  const events = raw && (view === 'agents' || roller.harness === 'codex' || !actf) ?
+  // OpenClaw 最后一次失败可能没有正文，因此只在原始事件中出现。
+  const openclaw = ['openclaw','openclaw-tui'].includes(roller?.harness);
+  const events = raw && (view === 'agents' || roller.harness === 'codex' || openclaw || !actf) ?
     (source === raw ? rows : await readLines(raw)) : [];
   const spawn = events.find(e => e.type === 'session_meta')?.payload?.source?.subagent?.thread_spawn;
   if (view === 'agents') return assistantTree(panel,roller,actf,steps,raw,events,spawn);
@@ -1551,12 +1567,20 @@ async function inspectTrace(panel,r,view) {
   const check = (title,text,state='note') => panel.append(el('div','check',title,pill(text,state)));
   panel.append(el('p','sub','只核对已导入的会话。评分反映任务完成度，不能证明轨迹完整。'));
   if (spawn) check('会话范围','仅子会话 · 未核对父会话');
+  if (roller?.reviewWarning) check('评审覆盖',roller.reviewWarning,'error');
   if (roller?.readError || pg?.readError) check('文件读取',roller?.readError || pg.readError,'error');
   if (roller && !raw) check('原始事件','未导入 trace.jsonl');
+  const last = openclaw && events.findLast(e => e?.message?.role === 'assistant')?.message;
+  if (last?.errorMessage && ['error','aborted'].includes(last.stopReason)) {
+    check('原始轨迹结束原因',last.stopReason === 'error' ? '执行错误' : '执行中止','error');
+    panel.append(el('pre','',last.errorMessage));
+  }
   if (!steps.length) {
     check('ACTF',actf ? '没有步骤' : '未导入');
+    // DSH 的输出上限单独记为 max-tokens，不属于通用 error 事件。
     const reason = events.at(-1)?.payload?.event?.data?.reason;
     if (reason?.kind === 'error') check('原始轨迹结束原因',reason.error?.code || reason.error?.message || '执行错误','error');
+    if (reason?.kind === 'max-tokens') check('原始轨迹结束原因','达到模型输出上限（max-tokens）','error');
   }
   else {
     const ordered = steps.every((s,i) => s.step_id === i+1);
@@ -1614,8 +1638,9 @@ async function inspectTrace(panel,r,view) {
     check('PanguML 窗口',windows.length+' / '+(total ?? '未知')+(complete ? ' 连续' : ' · 请核对编号'),complete ? 'ok' : 'note');
     const truncated = windows.filter(w => w.track === 'truncated').length;
     if (truncated) check('PanguML 截断分类',truncated+' 个窗口');
-    const pairs = windows.filter(w => w.entries.some(e => e.item.evaluated) && w.entries.some(e => !e.item.evaluated)).length;
-    check('原版与评价版配对',pairs+' / '+windows.length,pairs === windows.length ? 'ok' : 'note');
+    const paired = windows.filter(w => w.track !== 'truncated' && w.track !== 'rules');
+    const pairs = paired.filter(w => w.entries.some(e => e.item.evaluated) && w.entries.some(e => !e.item.evaluated)).length;
+    if (paired.length) check('原版与评价版配对',pairs+' / '+paired.length,pairs === paired.length ? 'ok' : 'note');
   } else check('PanguML','没有匹配的窗口');
   if (pg?.pgStats?.summary?.conversion_errors) {
     check('目录转换错误',pg.pgStats.summary.conversion_errors,'error');
@@ -1623,7 +1648,7 @@ async function inspectTrace(panel,r,view) {
   }
   const scores = new Set([roller?.score,...windows.map(w => w.score)].filter(Number.isFinite));
   check('有效评分',!scores.size ? '未提供' : scores.size > 1 ? '不一致 · '+[...scores].join(' / ') :
-    [...scores][0]+(Number.isFinite(roller?.score) && Number.isFinite(pg?.score) ? ' · 两种格式一致' : ' · 单一来源'),
+    [...scores][0]+(Number.isFinite(roller?.score) && windows.some(w => Number.isFinite(w.score)) ? ' · 两种格式一致' : ' · 单一来源'),
     scores.size > 1 ? 'error' : scores.size ? 'ok' : 'note');
 }
 
@@ -1661,11 +1686,13 @@ function inspector() {
   const table = el('dl');
   const m = kind === 'actf' ? metrics(doc) : r.m;
   const meta = doc?.meta_info, unique = meta?.unique_info;
-  const review = pgWindow && pgReview(doc);
+  const review = pgWindow && !pgWindow.linkedReview && pgReview(doc);
   const values = r.pg ? {
     '任务':r.task,'模型':meta?.teacher,'格式':doc && 'PanguML '+(doc.version || ''),
     '分类':pgLabels[pgWindow?.track],'窗口':meta && (meta.context_window+' / '+meta.context_windows),
-    'Hive 完成度':meta && (Number.isFinite(review?.completion) ? review.completion : '当前记录无评分'),
+    'Hive 完成度':meta && (Number.isFinite(review?.completion) ? review.completion :
+      pgWindow.linkedReview?.score ?? (pgWindow.track === 'truncated' ? '截断记录无独立评价' : '当前记录无评分')),
+    '评分来源':pgWindow?.linkedReview?.scoreSource,
     '记录等级':unique?.eval_result?.level,'对话轮数':meta?.rounds,
     '助手回复':unique?.info?.assistant_num,'工具结果':unique?.info?.tool_num,
     '生成日期':meta?.response_generate_time,'会话 ID':meta?.session_id,'记录 UUID':unique?.uuid
@@ -1683,7 +1710,7 @@ function inspector() {
     if (value != null && value !== '') table.append(el('dt','',key),el('dd','',typeof value === 'number' ? String(value) : pretty(value)));
   }
   side.append(table);
-  const evaluations = review ? [{evaluation:review}] : r.evaluations;
+  const evaluations = pgWindow?.linkedReview?.evaluations || (review ? [{evaluation:review}] : r.evaluations);
   if (evaluations.length) side.append(el('h3','',review ? 'Hive 任务评审' : 'Hive 逐轮评审'));
   for (const entry of evaluations) {
     const ev = entry.evaluation || {};

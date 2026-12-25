@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from argparse import Namespace
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from .export_roller import _proxy_rows, _segment_calls, _sessions
@@ -205,6 +205,29 @@ def export_panguml(stats: dict, task: Path, output: Path) -> None:
                 segments = pg.convert_trajectory(path)
                 # 只取主会话各窗口能匹配到的第一份真实请求，不混入子代理、摘要或评审请求。
                 windows = {rid: i for i, seg in enumerate(segments) for rid in seg.response_ids}
+                # 只复用已通过分段校验的同一主会话。未生成 Roller 或无法核对时仍按原生会话转换。
+                for info_path in roller.rglob("info.json"):
+                    try:
+                        info = json.loads(info_path.read_bytes())
+                        if (info["provenance"]["import"]["source_path"] != str(path)
+                                or not info["trajectory"].get("sft_segments")):
+                            continue
+                        steps = json.loads((info_path.parent / "trace_ACTF.json").read_bytes())["steps"]
+                    except (OSError, ValueError, KeyError, TypeError):
+                        continue
+                    # 只更新本窗口新增的、ID 唯一的调用。重放历史保留当时的参数和权重。
+                    calls = [(i, c) for i, seg in enumerate(segments) for msg in seg.messages
+                             if msg.get("weight") != 0 for c in msg.get("tool_calls", [])]
+                    counts = Counter(c["id"] for _, c in calls)
+                    targets = {(i, c["id"], c["function"]["name"]): c["function"]
+                               for i, c in calls if c["id"] and counts[c["id"]] == 1}
+                    for step in steps:
+                        index = windows.get(step["extra"]["message_id"])
+                        for call in step["assistant_content"]["tool_calls"]:
+                            fn = targets.get((index, call["id"], call["name"]))
+                            if fn and call["name"] in {"Bash", "Write"}:
+                                fn["arguments"] = pg._json_text(call["arguments"])
+                    break
                 # 附件脚本会合并相邻回复，重试成功后也可能保留被截断的思考。
                 # 用原始消息 ID 定位受影响的窗口，其他窗口仍按附件规则分类。
                 truncated = set()

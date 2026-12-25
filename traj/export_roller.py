@@ -178,7 +178,7 @@ def _chat_response(res):
     return response
 
 
-def _hermes_calls(task: Path, session: dict):
+def _hermes_calls(task: Path, session: dict, session_tools=()):
     """按工具调用 ID 或唯一的回复正文关联。只还原能与会话互证的 Chat 响应。"""
     # 每个键只允许匹配一次。重复键记为 None，避免把重试或另一轮的响应套到当前消息上。
     calls = {}
@@ -209,14 +209,35 @@ def _hermes_calls(task: Path, session: dict):
         key = tuple(t["id"] for t in msg.get("tool_calls") or []) or msg.get("content")
         if not key or not isinstance(key, (str, tuple)):
             continue
-        # 纯文本回复没有调用 ID，额外核对系统提示词，排除同模型的其他会话。
+        # 长会话的系统提示词可能更新。纯文本回复还可用请求中本会话的工具结果 ID 互证。
         if isinstance(key, str) and not any(
-            m.get("role") == "system" and m.get("content") == session.get("system_prompt")
+            (m.get("role") == "system" and m.get("content") == session.get("system_prompt"))
+            or (m.get("role") == "tool" and m.get("tool_call_id") in session_tools)
             for m in req["messages"]
         ):
             continue
         calls[key] = None if key in calls else (row.get("id"), row.get("ts"), req, response)
     return calls
+
+
+def _hermes_query(profile: Path, session: dict):
+    """压缩后的快照可能只剩末轮。发现会话和关联评审都用同一条原始首问。"""
+    database = profile / "state.db"
+    if database.is_file():
+        with _open_db(database) as db:
+            sid = session["session_id"]
+            columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
+            if {"id", "source", "parent_session_id"} <= columns and db.execute(
+                "SELECT 1 FROM sessions WHERE id=? AND (source='subagent' OR parent_session_id != '')", (sid,)
+            ).fetchone():
+                return ""
+            columns = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+            if {"id", "session_id", "role", "content"} <= columns:
+                first = db.execute("SELECT content FROM messages WHERE session_id=? AND role='user' "
+                                   "ORDER BY id LIMIT 1", (sid,)).fetchone()
+                if first:
+                    return _text(first[0]).strip()
+    return next((_text(m.get("content")).strip() for m in session["messages"] if m.get("role") == "user"), "")
 
 
 def _hermes(task: Path, path: Path, captured: list):
@@ -241,9 +262,14 @@ def _hermes(task: Path, path: Path, captured: list):
             continue
         if history.get("agent_name") == profile.name and history.get("turns"):
             histories.append(history)
+    if len(histories) > 1:
+        query = _hermes_query(profile, session)
+        matches = [h for h in histories if query and _text(h.get("query")).strip() == query]
+        if len(matches) == 1:
+            histories = matches
     turns = histories[0]["turns"] if len(histories) == 1 else []
     messages = session["messages"]
-    calls = _hermes_calls(task, session)
+    calls = None
     times = {}
     zone = None
     db_path = profile / "state.db"
@@ -264,10 +290,14 @@ def _hermes(task: Path, path: Path, captured: list):
             if ((len(turns) > 1 or reason == "上下文已压缩")
                     and {"id", "session_id", "role", "content", "tool_call_id", "tool_calls", "timestamp"} <= columns):
                 db.row_factory = sqlite3.Row
+                session_tools = {r[0] for r in db.execute(
+                    "SELECT tool_call_id FROM messages WHERE session_id=? AND role='tool' AND tool_call_id != ''", (sid,)
+                )}
+                calls = _hermes_calls(task, session, session_tools)
                 recovered, seen = [], set()
                 timeline, users, results = [], [], {}
                 questions = {t["user_input"] for t in turns}
-                # 压缩会重复写入旧消息，工具结果还可能变成缩略版。第一份必须与首次实际回放互证。
+                # 压缩可能缩写工具结果。只要实际请求回放过，就核对首次回放和数据库原文。
                 replay = {}
                 for call in calls.values():
                     if call and call[2]:
@@ -281,7 +311,10 @@ def _hermes(task: Path, path: Path, captured: list):
                         m["tool_calls"] = json.loads(m["tool_calls"])
                     role, text = m["role"], m.get("content", "")
                     key = m.get("tool_call_id") or tuple(t["id"] for t in m.get("tool_calls") or []) or text
-                    if role == "assistant" and text.startswith("[CONTEXT COMPACTION — REFERENCE ONLY]") and not calls.get(key):
+                    # 压缩摘要可能包着上一轮回复。纯历史不算新回复，带实际工具调用的记录仍保留。
+                    if role == "assistant" and not m.get("tool_calls") and not calls.get(key) and text.startswith(
+                        ("[CONTEXT COMPACTION — REFERENCE ONLY]", "[PRIOR CONTEXT — for reference only; not a new message]")
+                    ):
                         continue
                     if role != "user" or text in questions:
                         if (role, key) in seen:
@@ -291,7 +324,7 @@ def _hermes(task: Path, path: Path, captured: list):
                     recovered.append(m)
                     if role == "tool":
                         results[key] = m
-                        if replay.get(key) != text:
+                        if key in replay and replay[key] != text:
                             reason = "工具结果无法与实际请求核对"
                     elif role == "user":
                         users.append(m)
@@ -307,6 +340,7 @@ def _hermes(task: Path, path: Path, captured: list):
                 # 将每条用户消息放在第一次实际携带它的请求前，工具结果仍紧跟原调用。
                 if timeline and reason in (None, "上下文已压缩"):
                     ordered = []
+                    unreplayed = results.keys() - replay.keys()
                     for stamp, prompt, reply in sorted(timeline, key=lambda t: t[0]):
                         for item in prompt:
                             if users and item["role"] == "user" and item.get("content") == users[0]["content"]:
@@ -316,9 +350,15 @@ def _hermes(task: Path, path: Path, captured: list):
                                     user["_timestamp"], zone
                                 ).strftime("%Y%m%d%H%M%S%f")[:17] > stamp:
                                     user.pop("_timestamp")
+                                # 换轮时末次工具结果可能没有再发给模型。只在确认下一轮首问时放行，
+                                # 结果保留在 ACTF，分段 SFT 仍只取实际请求，不补写这条结果。
+                                if user["content"] in questions and ordered:
+                                    unreplayed.discard(ordered[-1].get("tool_call_id"))
                                 ordered.append(user)
                         ordered.append(reply)
                         ordered.extend(results[t["id"]] for t in reply.get("tool_calls") or [] if t["id"] in results)
+                    if unreplayed:
+                        reason = "工具结果无法与实际请求核对"
                     if len(ordered) == len(recovered) and not users:
                         messages = ordered
                     else:
@@ -330,6 +370,8 @@ def _hermes(task: Path, path: Path, captured: list):
                     key = role, tid or tuple(t["id"] for t in json.loads(tools or "[]") or []) or text
                     times[key] = None if key in times else ts
 
+    if calls is None:
+        calls = _hermes_calls(task, session)
     if len(histories) > 1:
         reason = "无法唯一关联多份评审轨迹"
     elif turns:
@@ -702,21 +744,21 @@ def _segment_calls(task, trace, steps, kind):
         if res.get("chunks"):
             blocks, args, complete = {}, {}, False
             for chunk in res["chunks"]:
-                kind, index = chunk.get("type"), chunk.get("index")
-                if kind == "message_start":
+                chunk_type, index = chunk.get("type"), chunk.get("index")
+                if chunk_type == "message_start":
                     reply = dict(chunk["message"])
-                elif kind == "content_block_start":
+                elif chunk_type == "content_block_start":
                     blocks[index] = dict(chunk["content_block"])
-                elif kind == "content_block_delta":
+                elif chunk_type == "content_block_delta":
                     delta = chunk["delta"]
                     if "partial_json" in delta:
                         args[index] = args.get(index, "") + delta["partial_json"]
                     for key in ("text", "thinking"):
                         if key in delta:
                             blocks[index][key] = blocks[index].get(key, "") + delta[key]
-                elif kind == "message_delta":
+                elif chunk_type == "message_delta":
                     reply.update(chunk["delta"])
-                elif kind == "message_stop":
+                elif chunk_type == "message_stop":
                     complete = True
             if not complete:
                 raise SFTConversionError("Anthropic 代理响应没有完整结束")
@@ -728,20 +770,26 @@ def _segment_calls(task, trace, steps, kind):
             raise SFTConversionError(f"第 {i+1} 步 Anthropic 响应 ID 不匹配")
         if reply.get("stop_reason") not in {"end_turn", "tool_use", "stop_sequence"}:
             raise SFTConversionError(f"第 {i+1} 步 Anthropic 响应未正常结束（{reply.get('stop_reason')}）")
-        # Claude Code 落盘时会省略切换到当前目录的 cd。只有原始命令与落盘命令能精确互证时
-        # 才恢复模型实际输出的参数；原始 trace.jsonl 不变，其他差异仍交给分段校验拒绝。
-        directory = cwd.get(ids[i])
-        if directory:
-            tools = {b["id"]: b for b in reply["content"] if b["type"] == "tool_use" and b["name"] == "Bash"}
+        # Claude Code 落盘时可能省略当前目录的 cd，或把 Write 正文中的 Unicode 转义解成字符。
+        # 只在变换后与落盘值完全一致时恢复模型原文，其他差异仍交给分段校验。
+        if kind == "claude-code":
+            directory = cwd.get(ids[i])
+            tools = {(b["id"], b["name"]): b["input"] for b in reply["content"] if b["type"] == "tool_use"}
             for tool in steps[i]["assistant_content"]["tool_calls"]:
-                if tool["name"] != "Bash" or tool["id"] not in tools:
+                args = tools.get((tool["id"], tool["name"]))
+                if not isinstance(args, dict):
                     continue
-                raw = tools[tool["id"]]["input"].get("command")
-                recorded = tool["arguments"].get("command")
-                if isinstance(raw, str) and raw != recorded and re.sub(
-                    r"(^|; )cd " + re.escape(directory) + r" && ", r"\1", raw, count=1
-                ) == recorded:
-                    tool["arguments"]["command"] = raw
+                recorded = tool["arguments"]
+                if tool["name"] == "Bash" and directory and isinstance(args.get("command"), str):
+                    raw = args["command"]
+                    if re.sub(r"(^|; )cd " + re.escape(directory) + r" && ", r"\1", raw, count=1) == recorded.get("command"):
+                        recorded["command"] = raw
+                elif tool["name"] == "Write" and isinstance(args.get("content"), str):
+                    raw = args["content"]
+                    if raw != recorded.get("content") and re.sub(
+                        r"(?<!\\)\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), raw
+                    ) == recorded.get("content"):
+                        recorded["content"] = raw
         yield row["id"], row["req"], reply, True, boundaries.get(ids[i])
 
 
@@ -817,9 +865,11 @@ def _sessions(stats: dict, task: Path, codex_children=None):
                     continue
                 try:
                     with p.open("rb") as stream:
-                        events = json.load(stream)["messages"] if kind == "hermes" else (
-                            json.loads(line) for line in stream if line.strip())
-                        for event in events:
+                        if kind == "hermes":
+                            if _hermes_query(p.parents[1], json.load(stream)) in queries.values():
+                                paths.add(p)
+                            continue
+                        for event in (json.loads(line) for line in stream if line.strip()):
                             if event.get("isSidechain"):
                                 break
                             msg = event.get("message") or event.get("payload") or event
@@ -827,7 +877,7 @@ def _sessions(stats: dict, task: Path, codex_children=None):
                                 if _text(msg.get("content")).strip() in queries.values():
                                     paths.add(p)
                                 break
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
                     continue  # 相邻文件可能未写完，不能影响已有主会话。
         for candidate in sorted(paths):
             sid = ""
