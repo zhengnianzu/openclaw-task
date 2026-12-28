@@ -25,6 +25,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -95,6 +97,20 @@ def run(step_input: dict) -> dict:
     if not (proxy_logs / "traj" / "data").is_dir():
         print(f"[reformat] 警告：{proxy_logs}/traj/data 不存在，只能按会话文件导出")
 
+    if harness == "opencode":
+        # 旧实例的 SQLite 是与任务目录同名的单个对象，restore 只查目录内的 opencode.db。
+        missing = [a for a in stats["agents"] if not a.get("trajectory") or not Path(a["trajectory"]).is_file()]
+        db = task_root / "opencode.db"
+        root = params.get("legacy_opencode_obs_root")
+        if missing and root and not db.is_file():
+            if not root.startswith("obs://"):
+                raise ValueError("legacy_opencode_obs_root 需要完整的 obs:// 源目录")
+            exe = shutil.which("obsutil") or str(Path.home() / "obsutil/obsutil")
+            uri = root.rstrip("/") + "/" + Path(step_input["task"]["config_name"]).stem
+            subprocess.run([exe, "cp", uri, str(db), "-f"], check=True)
+        for agent in missing:
+            agent["trajectory"] = str(db) if db.is_file() else None
+
     # 输出目录与 run_stats 的内嵌导出完全一致：traj_stats_result.json 同级目录下。
     logs_dir = stats_path.parent
     roller_dir = logs_dir / "roller"
@@ -102,7 +118,7 @@ def run(step_input: dict) -> dict:
     outputs = {}
     if "roller" in formats:
         from traj.export_roller import export_roller
-        export_roller(stats, task_root, roller_dir)
+        export_roller(stats, task_root, roller_dir, allow_valid_prefix=params.get("allow_valid_prefix", True))
         outputs["roller"] = {"path": os.path.relpath(roller_dir, task_root), "kind": "dir"}
     if "panguml" in formats:
         from traj.export_panguml import export_panguml
@@ -114,13 +130,15 @@ def run(step_input: dict) -> dict:
     segments = _count_lines(roller_dir / "sft_segments.jsonl")
     metrics = {"actf": actf, "sft": sft, "segments": segments,
                "panguml_files": sum(1 for p in panguml_dir.rglob("*") if p.is_file()) if panguml_dir.is_dir() else 0}
-    decision = "pass" if actf > 0 else "reject"
+    error = None if actf else "没有转换出可用的 ACTF 轨迹"
+    if actf and params.get("require_sft") and not (sft or segments):
+        error = "仅生成 ACTF，没有有效 SFT 或分段"
     return {
-        "decision": decision,
+        "decision": "reject" if error else "pass",
         "outputs": outputs,
         "params": {"sft_count": sft, "segment_count": segments, "harness": harness},
         "metrics": metrics,
-        "error": None if decision == "pass" else "没有转换出可用的 ACTF 轨迹",
+        "error": error,
     }
 
 
