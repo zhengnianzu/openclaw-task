@@ -64,6 +64,31 @@ value}` 展开进 DSH runtime 子进程环境 → DSH 按 `apiKeyEnv` 名字在�
 `settings.yaml.credentials`，`chmod 600 ~/.dsh/settings.yaml`，验证跑通后删掉
 `~/.dsh/.credentials.yaml`。
 
+### 2.2 权限与自动批准（无人值守）
+
+DSH 的权限由两个开关成对决定：
+
+| `DSH_PERMISSION_MODE` | sandbox mode | approval policy | 行为 |
+| --- | --- | --- | --- |
+| `read-only` | `read-only` | `ask` | 只读；需要审批的操作在无 answerer 时 fail closed |
+| `workspace-write` | `workspace-write` | `ask` | 工作区可写；越界操作需要审批 |
+| `danger-full-access` | `danger-full-access` | `never` | 全盘读写/执行，不再产生审批请求 |
+
+`src/dsh_client.py` 默认在 runtime 子进程环境注入
+`DSH_PERMISSION_MODE=danger-full-access`（任务沙箱本身就是隔离边界），因此工具调用不会
+被审批卡住。可用以下方式覆盖：
+
+```python
+client = await build_dsh_client(permission_mode="workspace-write")
+# 或部署层环境变量
+export DSH_PERMISSION_MODE=workspace-write
+```
+
+`~/.dsh/settings.yaml` **不能**配置这个权限：0.3.x 的 `sdk` profile 里 settings 服务是
+关闭的，`permission:` / `permissionPresets:` 段不会进入 session，权限仍然按组合默认值
+`workspace-write + ask` 固定。settings.yaml 只被 `dsh_client` 用来读 provider / 默认路由 /
+credentials，权限必须走 runtime 环境变量。
+
 ## 3. Agent 模型选路（三层 fallback）
 
 `DshAgentManager.setup_agent` 按下面顺序拿 `(provider, model)`：

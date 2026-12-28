@@ -25,6 +25,13 @@ from src.workspace import BaseWorkspaceManager, copy_path
 
 logger = logging.getLogger("harness_automation")
 
+# DSH 的权限档位：沙箱模式 + 审批策略成对生效。
+#   read-only / workspace-write -> approval=ask（需要审批的操作没有 answerer 时 fail closed）
+#   danger-full-access          -> approval=never（全盘读写/执行，不再产生审批请求）
+# 任务沙箱本身就是隔离边界，默认用 danger-full-access，避免无人值守时工具调用被拦。
+DSH_PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
+DEFAULT_PERMISSION_MODE = "danger-full-access"
+
 
 def build_serper_env():
     """
@@ -192,11 +199,16 @@ def _build_env(
     *,
     tools_enabled: bool = True,
     system_prompt: Optional[str] = None,
+    permission_mode: str = DEFAULT_PERMISSION_MODE,
 ) -> Dict[str, str]:
     """组装 DSH runtime 子进程环境变量; 直接喂给 ``DeepSeekHarness(env=...)``。"""
 
     env: Dict[str, str] = {
         "DSH_HARNESS_TOOLS_ENABLED": "1" if tools_enabled else "0",
+        # DSH 组合层读取：sandbox-policy.mode 与 approval.policy 都由它派生。
+        # danger-full-access => sandbox=danger-full-access + approval=never，
+        # 工具调用不再弹审批，无人值守可直接执行。
+        "DSH_PERMISSION_MODE": permission_mode,
         "DSH_LLM_PI_AI_PROVIDERS": json.dumps(
             providers, ensure_ascii=False, separators=(",", ":")
         ),
@@ -354,6 +366,7 @@ class DshAgent:
             self._client.credentials,
             tools_enabled=self._client.tools_enabled,
             system_prompt=self._defaults.system_prompt,
+            permission_mode=self._client.permission_mode,
         )
 
         kwargs: Dict[str, Any] = {
@@ -488,9 +501,22 @@ class DshClient:
         patches: Optional[List[Path]] = None,
         tools_enabled: bool = True,
         nonstream_providers: Optional[List[str]] = None,
+        permission_mode: Optional[str] = None,
     ):
         self.dsh_home = (dsh_home or resolve_dsh_home()).expanduser().resolve()
         self.dsh_home.mkdir(parents=True, exist_ok=True)
+
+        # 权限档位：显式参数 > 部署环境变量 > 无人值守默认 danger-full-access。
+        requested_mode = (
+            permission_mode or os.environ.get("DSH_PERMISSION_MODE")
+            or DEFAULT_PERMISSION_MODE
+        )
+        if requested_mode not in DSH_PERMISSION_MODES:
+            raise DshHarnessError(
+                "DSH permission_mode 必须是 "
+                f"{'|'.join(DSH_PERMISSION_MODES)}, got {requested_mode!r}"
+            )
+        self.permission_mode = requested_mode
 
         # 0.3.x: 组合 = sdk profile 的 bundle 行 + 补丁层。项目补丁把
         # llm-pi-ai / system-prompt 这些仓库自定义行覆盖进来。
@@ -537,12 +563,13 @@ class DshClient:
         await self._activate_nonstream_bridge()
         logger.info(
             "DSH SDK 已就绪: dsh_home=%s profile=%s patches=%s "
-            "provider=%s model=%s",
+            "provider=%s model=%s permission_mode=%s",
             self.dsh_home,
             self.profile,
             [str(path) for path in self.patches],
             self.default_provider,
             self.default_model,
+            self.permission_mode,
         )
         return self
 
@@ -620,6 +647,7 @@ async def build_dsh_client(
     patches: Optional[List[str]] = None,
     tools_enabled: bool = True,
     nonstream: Optional[List[str]] = None,
+    permission_mode: Optional[str] = None,
 ) -> DshClient:
     """使用部署阶段已准备好的 dsh_home 构建客户端。"""
 
@@ -633,6 +661,7 @@ async def build_dsh_client(
         ),
         tools_enabled=tools_enabled,
         nonstream_providers=nonstream,
+        permission_mode=permission_mode,
     )
 
 

@@ -6,7 +6,10 @@ harness 轨迹落盘位置 (沙箱内路径, 脚本在沙箱里被 harness_autom
                  (主 agent 目录名不含 "evaluator"; evaluator 目录名含 "evaluator")
   - dsh        : ~/.dsh/sessions/<agent>/<session_name>/<encoded-cwd>/
                  <agent>-<session_name>/session.jsonl.zstd  (zstd 压缩事件流)
-  - opencode   : ~/.local/share/opencode/opencode.db (SQLite, 所有 session 共用一个库)
+  - opencode   : <HOME>/.local/share/opencode/opencode.db (SQLite, 所有 session 共用一个库)
+                 harness 把 HOME 改到 workspace 父级, 所以实际是
+                 ~/.config/opencode/.local/share/opencode/opencode.db;
+                 旧版客户端(未改 HOME)才是 ~/.local/share/opencode/opencode.db。
                  main / evaluator 靠 session.agent 字段区分, 工具调用在 part 表
                  (type=='tool' 行), 逐轮文本/工具在 message+part 表
   - pi         : ~/.pi/agent/sessions/*.jsonl, 工具调用在 content 部件 type=='toolCall'
@@ -744,7 +747,32 @@ class OpencodeAdapter(HarnessAdapter):
     name = "opencode"
 
     def _db_path(self) -> Path:
-        return Path("~/.local/share/opencode/opencode.db").expanduser()
+        """定位 opencode 的 SQLite 库。
+
+        harness 启动 opencode CLI 时把 HOME 改到了 workspace 的父级
+        （opencode_client.execute: env["HOME"] = workspace.parent），所以 CLI 自己的
+        数据目录是 ``<workspace 父级>/.local/share/opencode``，而不是用户真实 HOME
+        下的 ``~/.local``。opencode 布局的 workspace 父级是 ``~/.config/opencode``，
+        因此真正的库在 ``~/.config/opencode/.local/share/opencode/opencode.db``；
+        旧版客户端（未改 HOME）才在 ``~/.local/share/opencode/opencode.db``。
+        这里逐个探测，取第一个存在的库；都不存在时返回当前布局推导的路径。
+        """
+        candidates: List[Path] = []
+        explicit = os.environ.get("OPENCODE_DB_PATH") or os.environ.get("OPENCODE_DATA_DIR")
+        if explicit:
+            explicit_path = Path(explicit).expanduser()
+            candidates.append(
+                explicit_path if explicit_path.name == "opencode.db"
+                else explicit_path / "opencode.db"
+            )
+        candidates.append(
+            Path("~/.config/opencode/.local/share/opencode/opencode.db").expanduser()
+        )
+        candidates.append(Path("~/.local/share/opencode/opencode.db").expanduser())
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
+        return candidates[0]
 
     def _find_session_id(self, agent_name: str) -> Optional[str]:
         """在库里找指定 agent 最新一次 session 的 id。库不可读/无匹配返回 None。"""

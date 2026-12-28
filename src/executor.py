@@ -432,6 +432,7 @@ def _make_options(timeout: int, client: Any):
         "src.codex_client":      ("src.codex_client",      "ExecutionOptions"),
         "src.pi_client":         ("src.pi_client",         "ExecutionOptions"),
         "src.grok_client":       ("src.grok_client",         "ExecutionOptions"),
+        "src.codebuddy_client":  ("src.codebuddy_client",    "ExecutionOptions"),
         "src.dsh_client":        ("src.dsh_client",          "ExecutionOptions"),
         "src.jiuwenswarm_client": ("src.jiuwenswarm_client", "ExecutionOptions"),
         "src.openclaw_local_client": ("src.openclaw_local_client", "ExecutionOptions"),
