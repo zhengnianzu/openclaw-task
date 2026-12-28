@@ -6,10 +6,7 @@
 
 ## 1. 安装
 
-官方文档：
-
-- Quickstart: <https://www.workbuddy.ai/docs/workbuddy/Quickstart>
-- Python SDK: <https://www.workbuddy.ai/docs/zh/cli/sdk-python>
+官方文档：以 CodeBuddy 官网的 Quickstart 和 Python SDK 页面为准。
 
 ```bash
 pip install codebuddy-agent-sdk==0.3.321
@@ -171,8 +168,8 @@ SDK 内部用 anyio task group 管理子进程，`connect()` 返回后这些 can
 
 - `src/codebuddy_client.py`：SDK 连接管理、消息映射、workspace / agent 管理。
 - `harness_automation.py`：
-  - `_setup_workspaces()` 增加 `workbuddy` 的 `CodebuddyWorkspaceManager`
-  - `run()` 增加 `workbuddy` 分发
+  - `_setup_workspaces()` 增加 `codebuddy` 的 `CodebuddyWorkspaceManager`
+  - `run()` 增加 `codebuddy` 分发
   - `_run_codebuddy()` 与 Pi/Grok 相同的统一执行流程
 - `src/executor.py::_make_options()` 增加 `src.codebuddy_client` 的 options 映射。
 - `requirements.txt`：新增 `codebuddy-agent-sdk==0.3.321`。

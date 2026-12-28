@@ -4,6 +4,10 @@ harness 轨迹落盘位置 (沙箱内路径, 脚本在沙箱里被 harness_autom
   - hermes     : ~/.hermes/profiles/<agent-name>/sessions/session_*.json
   - claude-code: ~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl
                  (主 agent 目录名不含 "evaluator"; evaluator 目录名含 "evaluator")
+  - codebuddy  : ~/.codebuddy/projects/<encoded-cwd>/<session-id>.jsonl
+                 (事件流: message/function_call/function_call_result; evaluator 目录名含
+                  workspace-evaluator; token 多数挂在 step 最后一个 function_call 的
+                  providerData.usage/rawUsage，按 providerData.messageId 去重)
   - dsh        : ~/.dsh/sessions/<agent>/<session_name>/<encoded-cwd>/
                  <agent>-<session_name>/session.jsonl.zstd  (zstd 压缩事件流)
   - opencode   : <HOME>/.local/share/opencode/opencode.db (SQLite, 所有 session 共用一个库)
@@ -55,6 +59,60 @@ except ImportError:  # 部署环境缺 zstandard 时降级:DSH 轨迹解析返�
 
 evaluator_agent = "evaluator"
 _EVAL_COMP_RE = re.compile(r'"completion"\s*:\s*(null|-?[0-9.]+)')
+
+
+def _verdict_from_text(txt: str) -> Tuple[bool, Optional[float]]:
+    """从裁决原文里正则抓 completion（与 task_status 同口径）。"""
+    matches = _EVAL_COMP_RE.findall(txt or "")
+    if not matches:
+        return True, None
+    value = matches[-1]
+    return True, (None if value == "null" else float(value))
+
+
+def _eval_traj_rounds_from_jsonl(path: Path) -> List[str]:
+    """按轮聚合通用 jsonl 轨迹的 assistant 文本（基类兜底用）。
+
+    openclaw 行 type=message + message.role；claude-code 行 type=assistant +
+    message.role。CodeBuddy 使用顶层 role，走自己的 override。
+    """
+    rounds: Dict[Any, str] = {}
+    order: List[Any] = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line_idx, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict) or obj.get("type") not in ("assistant", "message"):
+                continue
+            msg = obj.get("message") or {}
+            if msg.get("role") != "assistant":
+                continue
+            key = msg.get("id")
+            if key is None:
+                key = f"__line{line_idx}"
+            content = msg.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "\n".join(
+                    block.get("text", "")
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+            else:
+                text = ""
+            if key not in rounds:
+                rounds[key] = text
+                order.append(key)
+            else:
+                rounds[key] += "\n" + text
+    return [rounds[key] for key in order]
+
 
 # ============================================================================
 # harness 适配器
@@ -551,6 +609,227 @@ def _read_dsh_events(zst_path: Path) -> List[Dict[str, Any]]:
         if isinstance(obj, dict):
             events.append(obj)
     return events
+
+
+class CodebuddyAdapter(HarnessAdapter):
+    """CodeBuddy (codebuddy-agent-sdk) 轨迹适配器。
+
+    沙箱落盘: ``~/.codebuddy/projects/<encoded-cwd>/<session-id>.jsonl``
+    (每行一个事件；cwd 为 session 独立目录，目录名含 workspace-evaluator 的是
+    evaluator 轨迹)。
+
+    事件形态:
+      - ``type=message, role=assistant``: 一轮模型回复，content 为
+        ``[{"type":"output_text","text":...}]``；providerData 带 messageId/stepSeq/model。
+      - ``type=function_call``: 工具调用，name/arguments/callId；同一 step 的多个
+        工具调用共享 providerData.messageId。
+      - ``type=function_call_result``: 工具结果，按 callId 与 function_call 配对。
+      - token 用量不一定落在 assistant message 上：多数版本挂在**该 step 最后一个**
+        function_call 的 ``providerData.usage`` / ``rawUsage`` / ``message.usage``；
+        所以按 providerData.messageId 去重，assistant 与 function_call 两处都收。
+    """
+
+    name = "codebuddy"
+
+    def find_trajectory(self, agent_name: str) -> Optional[Path]:
+        """定位指定 agent 最大的 session jsonl；evaluator 目录名含 evaluator。"""
+        projects = Path("~/.codebuddy/projects").expanduser()
+        if not projects.is_dir():
+            return None
+        want_eval = (agent_name == evaluator_agent)
+        cands: List[Path] = []
+        for d in projects.iterdir():
+            if not d.is_dir():
+                continue
+            is_eval = evaluator_agent in d.name.lower()
+            if is_eval != want_eval:
+                continue
+            cands.extend(
+                p for p in d.iterdir()
+                if p.is_file() and p.suffix == ".jsonl"
+            )
+        if not cands:
+            return None
+        return max(cands, key=lambda p: p.stat().st_size)
+
+    @staticmethod
+    def _usage_numbers(obj: Dict[str, Any]) -> Optional[Tuple[int, int, int]]:
+        """从一条事件里提取 (input, output, reasoning)。
+
+        兼容三种形态:
+          - message.usage: {input_tokens, output_tokens}
+          - providerData.usage: {inputTokens, outputTokens, outputTokensDetails}
+          - providerData.rawUsage: {prompt_tokens, completion_tokens,
+            completion_tokens_details.reasoning_tokens, completion_thinking_tokens}
+        """
+        provider = obj.get("providerData") or {}
+        candidates: List[Dict[str, Any]] = []
+        msg_usage = (obj.get("message") or {}).get("usage")
+        if isinstance(msg_usage, dict):
+            candidates.append(msg_usage)
+        if isinstance(provider.get("usage"), dict):
+            candidates.append(provider["usage"])
+        if isinstance(provider.get("rawUsage"), dict):
+            candidates.append(provider["rawUsage"])
+
+        primary: Optional[Dict[str, Any]] = None
+        for usage in candidates:
+            has_input = any(k in usage for k in ("input_tokens", "inputTokens", "prompt_tokens"))
+            has_output = any(k in usage for k in ("output_tokens", "outputTokens", "completion_tokens"))
+            if has_input or has_output:
+                primary = usage
+                break
+        if primary is None:
+            return None
+
+        inp = int(
+            primary.get("input_tokens")
+            or primary.get("inputTokens")
+            or primary.get("prompt_tokens")
+            or 0
+        )
+        out = int(
+            primary.get("output_tokens")
+            or primary.get("outputTokens")
+            or primary.get("completion_tokens")
+            or 0
+        )
+        # reasoning 可能只出现在 rawUsage / providerData.usage 的 details 里，
+        # 而 message.usage 只有 input/output；逐个候选取最大值，避免漏计或重复。
+        reasoning_values: List[int] = []
+        for usage in candidates:
+            details = usage.get("completion_tokens_details")
+            if isinstance(details, dict):
+                reasoning_values.append(int(details.get("reasoning_tokens") or 0))
+            reasoning_values.append(int(usage.get("completion_thinking_tokens") or 0))
+            out_details = usage.get("outputTokensDetails")
+            if isinstance(out_details, list):
+                reasoning_values.append(sum(
+                    int(d.get("reasoning_tokens") or 0)
+                    for d in out_details if isinstance(d, dict)
+                ))
+            reasoning_values.append(int(usage.get("reasoning_tokens") or 0))
+        reasoning = max(reasoning_values or [0])
+        return inp, out, reasoning
+
+    def analyze(self, path: Path, agent_name: str) -> Dict[str, int]:
+        """统计 assistant 轮数、工具调用与 token；口径对齐 ClaudeCodeAdapter。"""
+        tool_calls = 0
+        assistant_rounds = 0
+        round_tools: Dict[str, int] = {}
+        round_usage: Dict[str, Tuple[int, int, int]] = {}
+        seen_rounds: set = set()
+
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line_idx, line in enumerate(f):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                provider = obj.get("providerData") or {}
+                etype = obj.get("type")
+
+                if etype == "message" and obj.get("role") == "assistant":
+                    # API 失败占位消息不是有效回复，不计轮次/用量。
+                    if provider.get("error") or provider.get("skipRun"):
+                        continue
+                    key = str(
+                        provider.get("messageId")
+                        or obj.get("id")
+                        or f"__line{line_idx}"
+                    )
+                    if key not in seen_rounds:
+                        seen_rounds.add(key)
+                        assistant_rounds += 1
+                        round_tools.setdefault(key, 0)
+                    if key not in round_usage:
+                        numbers = self._usage_numbers(obj)
+                        if numbers is not None:
+                            round_usage[key] = numbers
+                    continue
+
+                if etype == "function_call":
+                    tool_calls += 1
+                    key = str(
+                        provider.get("messageId")
+                        or obj.get("id")
+                        or f"__line{line_idx}"
+                    )
+                    round_tools[key] = round_tools.get(key, 0) + 1
+                    if key not in seen_rounds:
+                        # 极端情况下该 step 只落了 function_call：仍算一个 assistant 轮。
+                        seen_rounds.add(key)
+                        assistant_rounds += 1
+                    if key not in round_usage:
+                        numbers = self._usage_numbers(obj)
+                        if numbers is not None:
+                            round_usage[key] = numbers
+
+        plain_rounds = sum(
+            1 for key in seen_rounds if round_tools.get(key, 0) == 0
+        )
+        input_tk = sum(v[0] for v in round_usage.values())
+        output_tk = sum(v[1] for v in round_usage.values())
+        reasoning_tk = sum(v[2] for v in round_usage.values())
+        return {
+            "tool_calls": tool_calls,
+            "plain_rounds": plain_rounds,
+            "assistant_rounds": assistant_rounds,
+            "input_tokens": input_tk,
+            "output_tokens": output_tk,
+            "reasoning_tokens": reasoning_tk,
+            "total_tokens": input_tk + output_tk + reasoning_tk,
+        }
+
+    def extract_eval_traj_verdict(self, path: Optional[Path]) -> Tuple[bool, Optional[float]]:
+        """从 evaluator 的 assistant output_text 里取首轮裁决。
+
+        CodeBuddy 的 assistant 行是顶层 ``role=assistant``，不是 claude/openclaw
+        的 ``message.role``，基类 jsonl 解析器识别不到，这里单独实现。
+        """
+        if not path or not os.path.isfile(path):
+            return False, None
+        rounds: Dict[str, str] = {}
+        order: List[str] = []
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line_idx, line in enumerate(f):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("type") != "message" or obj.get("role") != "assistant":
+                    continue
+                provider = obj.get("providerData") or {}
+                if provider.get("error") or provider.get("skipRun"):
+                    continue
+                key = str(
+                    provider.get("messageId")
+                    or obj.get("id")
+                    or f"__line{line_idx}"
+                )
+                content = obj.get("content")
+                text = "\n".join(
+                    block.get("text", "")
+                    for block in content
+                    if isinstance(block, dict)
+                    and block.get("type") in ("output_text", "text")
+                ) if isinstance(content, list) else (content if isinstance(content, str) else "")
+                if key not in rounds:
+                    rounds[key] = text
+                    order.append(key)
+                else:
+                    rounds[key] += "\n" + text
+        return _first_verdict_round([rounds[k] for k in order])
 
 
 class DshAdapter(HarnessAdapter):
@@ -1906,11 +2185,13 @@ HARNESS_ADAPTER_CLASSES: Dict[str, type] = {
     "openclaw-tui": OpenclawAdapter,
     "hermes": HermesAdapter,
     "claude-code": ClaudeCodeAdapter,
+    "codebuddy": CodebuddyAdapter,
     "dsh": DshAdapter,
     "opencode": OpencodeAdapter,
     "pi": PiAdapter,
     "grok": GrokAdapter,
     "openjiuwen": OpenjiuwenAdapter,
+    "jiuwenswarm": JiuwenSwarmAdapter,
     "jiuwenswarm-dev": JiuwenSwarmAdapter,
     "jiuwenswarm-dev-stable": JiuwenSwarmAdapter,
     "jiuwenswarm-xiaoyi": JiuwenSwarmXiaoyiAdapter,
