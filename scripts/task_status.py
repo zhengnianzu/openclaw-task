@@ -53,6 +53,8 @@ RUN_LOG_PATH = "/home/ma-user/workspace/workdir/run.log"
 # Windows 沙箱 (config system.platform == "windows"): 用户目录 C:\Users\win11admin
 WIN_RUN_LOG_PATH = r"C:\Users\win11admin\workspace\workdir\run.log"
 EVALUATOR_USE_LOG = LOGS_DIR / "evaluator_use.log"
+# 支持 Roller / PanguML 导出的 harness；scripts/step_reformat.py 共用这份名单。
+EXPORT_HARNESSES = frozenset({"openclaw", "openclaw-tui", "hermes", "claude-code", "codex", "pi", "dsh", "taichu"})
 
 # ============================================================================
 # 通用工具
@@ -510,8 +512,14 @@ def run_stats(config_file: Optional[str] = None, traj_stats_result: Optional[str
     with open(result_path, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
 
+    # Hive 流水线里有独立的 reformat 步骤时（见 scripts/step_reformat.py），由它导出，
+    # 这里只写统计，避免同一沙箱里导出两遍。
+    if os.environ.get("HIVE_SKIP_INLINE_EXPORT") == "1":
+        print("[roller] HIVE_SKIP_INLINE_EXPORT=1，导出交给 reformat 步骤")
+        return result_path
+
     # 复用上面由 harness_adapter 定位的主轨迹，转换结果随 logs/ 一起上传。
-    if result["harness"] in {"openclaw", "openclaw-tui", "hermes", "claude-code", "codex", "pi", "dsh", "taichu"}:
+    if result["harness"] in EXPORT_HARNESSES:
         try:
             from traj.export_roller import export_roller
             export_roller(result, PROJECT_ROOT, result_path.parent / "roller")

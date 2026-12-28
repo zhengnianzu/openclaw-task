@@ -285,8 +285,6 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
         if isinstance(error_message, BaseException):
             index["error_type"] = type(error_message).__name__
             trace["exception"] = traceback.format_exception(error_message)
-    elif stream_status == "SUCCESS_CLIENT_CLOSED":
-        trace["exception"] = traceback.format_exception(error_message)
     index["offset"], index["length"] = _dump_json(TRAJECTORY_DIR / index["file"], trace)
     _dump_json(TRAJECTORY_DIR / "index.jsonl", index)
 
@@ -533,7 +531,7 @@ async def anthropic_messages(req: Request):
                         _cache_read = _u.get("cache_read_input_tokens") or _cache_read
                         _cache_write = _u.get("cache_creation_input_tokens") or _cache_write
 
-            # 统一分类时保留关闭异常原文；成功与否由协议完成状态决定。
+            # 按协议结束标记区分正常关闭和中途取消，仅失败时记录异常。
             _append_index(req, "anthropic", model, {
                 "type": "anthropic_passthrough_sse_capture", "chunks": up_chunks,
                 "headers": {"content-type": "text/event-stream"},
@@ -770,7 +768,7 @@ async def openai_chat_completions(req: Request):
                         _cache_read = _u.get("cache_read_input_tokens") or details.get("cached_tokens") or 0
                         _cache_write = _u.get("cache_creation_input_tokens") or 0
 
-            # 统一分类，正常收尾取消也保留原始诊断信息。
+            # 按协议结束标记区分正常关闭和中途取消，仅失败时记录异常。
             _append_index(req, "openai", model, {
                 "type": "openai_passthrough_sse_capture", "chunks": up_chunks,
                 "headers": {"content-type": "text/event-stream"},
