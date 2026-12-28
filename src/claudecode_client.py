@@ -50,25 +50,39 @@ _CC_FORCE_KILL_WAIT_SECONDS = 3.0
 # Claude Code CLI 的用户级配置
 _CC_USER_SETTINGS_PATH = Path("~/.claude/settings.json").expanduser()
 
+# 后台/小任务模型：老版本读 SMALL_FAST，2.1.x 读 DEFAULT_HAIKU。
+# 两者未显式配置时，统一回落到主 agent 模型，避免自定义网关不认内置 haiku。
+_CC_SMALL_FAST_KEYS = (
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+)
 
-def _read_cc_small_fast_model() -> Optional[str]:
-    """从 ~/.claude/settings.json 读 env.ANTHROPIC_SMALL_FAST_MODEL,读不到返回 None。
 
-    仅在 setup_agent 有 override 且 override.model 存在时调用。文件/JSON/字段任何
-    一环缺失都返回 None,交由上层降级到 override.model。
-    """
+def _read_cc_settings() -> Dict[str, Any]:
+    """读取 ~/.claude/settings.json；文件/JSON 不可用时返回空 dict。"""
     override_path = os.environ.get("CLAUDE_SETTINGS_PATH")
     path = Path(override_path).expanduser() if override_path else _CC_USER_SETTINGS_PATH
     if not path.is_file():
-        return None
+        return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as e:
-        logger.warning("读取 %s 失败,SMALL_FAST_MODEL 回落 override: %s", path, e)
-        return None
-    env = data.get("env") if isinstance(data, dict) else None
-    val = env.get("ANTHROPIC_SMALL_FAST_MODEL") if isinstance(env, dict) else None
-    return val if isinstance(val, str) and val.strip() else None
+        logger.warning("读取 %s 失败，跳过小模型回落: %s", path, e)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _read_cc_settings_env(settings: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    """返回 settings.json 的 env 段（只保留标量值）。"""
+    data = settings if settings is not None else _read_cc_settings()
+    env = data.get("env")
+    if not isinstance(env, dict):
+        return {}
+    return {
+        str(key): str(value)
+        for key, value in env.items()
+        if isinstance(value, (str, int, float)) and str(value).strip()
+    }
 
 # ============================================================================
 # 异常类型
@@ -878,16 +892,13 @@ class ClaudecodeAgentManager:
         # 没 override 的 agent (如 assistant1): 走原路径 (SDK 默认 ["user", "project"] 或类似) → 继续继承 ~/.claude/settings.json 里的根目录配置
         env: Dict[str, str] = {}
         extra_options: Dict[str, Any] = {}
+        settings = _read_cc_settings()
+        settings_env = _read_cc_settings_env(settings)
         effective_model = getattr(agent_config, "model", None)
         if override:
             if override.model:
                 effective_model = override.model
                 env["ANTHROPIC_MODEL"] = override.model
-                # (与 main agent 走 CLI 继承的配置源一致);读不到再降级 override.model。
-                env.setdefault(
-                    "ANTHROPIC_SMALL_FAST_MODEL",
-                    _read_cc_small_fast_model() or override.model,
-                )
             if override.base_url:
                 # claude-code 的 ANTHROPIC_BASE_URL 要求裸地址(不带 /v1),
                 normalized_base = override.base_url.strip().rstrip("/")
@@ -898,6 +909,29 @@ class ClaudecodeAgentManager:
                 env["ANTHROPIC_AUTH_TOKEN"] = override.api_key
             # 只读 project 段(通常不存在) → user 段完全跳过 → env 注入生效
             extra_options["setting_sources"] = ["project"]
+
+        # 小模型（后台/摘要/haiku 别名）：显式配置优先，缺省回落到主 agent 模型。
+        # override agent 会跳过 user settings，所以 settings 里显式配的值必须搬进 env；
+        # 两个键都没配时补成主模型，避免自定义网关不认内置 haiku 模型名。
+        main_model = str(
+            env.get("ANTHROPIC_MODEL")
+            or effective_model
+            or settings_env.get("ANTHROPIC_MODEL")
+            or settings.get("model")
+            or ""
+        ).strip()
+        filled: Dict[str, str] = {}
+        for key in _CC_SMALL_FAST_KEYS:
+            if str(env.get(key) or "").strip():
+                continue
+            value = str(settings_env.get(key) or "").strip() or main_model
+            if value:
+                env[key] = value
+                filled[key] = value
+        if filled:
+            logger.info(
+                "设置 Agent: %s | 小模型环境: %s", agent_name, filled
+            )
 
         self.client.register_agent_defaults(
             agent_name=agent_name,

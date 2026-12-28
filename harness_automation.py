@@ -13,6 +13,7 @@
 - jiuwenswarm-xiaoyi
 - pi agent
 - grok
+- codebuddy (CodeBuddy Code)
 - deepseek harness(dsh)
 共享部分: Simulator 工厂、main/CLI 入口。
 特有部分: WorkspaceManager / AgentManager 由 src/ 下的模块提供。
@@ -211,6 +212,9 @@ class HarnessAutomation:
         elif self.harness_type == "grok":
             from src.grok_client import GrokWorkspaceManager
             self.workspace_manager = GrokWorkspaceManager("~/.grok/workspace")
+        elif self.harness_type == "codebuddy":
+            from src.codebuddy_client import CodebuddyWorkspaceManager
+            self.workspace_manager = CodebuddyWorkspaceManager("~/.codebuddy/workspace")
         elif self.harness_type == "dsh":
             from src.dsh_client import DshWorkspaceManager
             self.workspace_manager = DshWorkspaceManager("~/.dsh/workspace")
@@ -249,6 +253,8 @@ class HarnessAutomation:
             return await self._run_pi()
         elif self.harness_type == "grok":
             return await self._run_grok()
+        elif self.harness_type == "codebuddy":
+            return await self._run_codebuddy()
         elif self.harness_type == "dsh":
             return await self._run_dsh()
         elif self.harness_type in (
@@ -558,6 +564,46 @@ class HarnessAutomation:
                 client=client,
                 get_agent_fn=client.get_agent,
                 execute_with_retry_fn=execute_grok,
+                simulator_factory=simulator_factory,
+                agent_system_prompts=agent_system_prompts,
+                max_turn=self.config.user_max_turn,
+                run_id=_RUN_ID,
+            )
+
+    async def _run_codebuddy(self) -> Dict[str, Any]:
+        from src.codebuddy_client import (
+            CodebuddyAgentManager,
+            build_codebuddy_client,
+            make_codebuddy_execute_with_retry,
+            make_codebuddy_get_agent,
+        )
+        from src.executor import execute_queries
+
+        async with await build_codebuddy_client() as client:
+            self.client = client
+            await self._setup_workspaces()
+
+            agent_manager = CodebuddyAgentManager(
+                client,
+                self.workspace_manager,
+                agent_overrides=self.agent_overrides,
+            )
+            for agent_config in self.config.agents:
+                await agent_manager.setup_agent(agent_config)
+
+            simulator_factory = lambda: create_simulator(
+                self.config, self.simulator_model_cfg
+            )
+            agent_system_prompts = {
+                a.name: a.system_prompt
+                for a in self.config.agents
+                if a.system_prompt
+            }
+            return await execute_queries(
+                queries=self.config.queries,
+                client=client,
+                get_agent_fn=make_codebuddy_get_agent(client),
+                execute_with_retry_fn=make_codebuddy_execute_with_retry(client),
                 simulator_factory=simulator_factory,
                 agent_system_prompts=agent_system_prompts,
                 max_turn=self.config.user_max_turn,
