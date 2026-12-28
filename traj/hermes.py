@@ -126,7 +126,11 @@ def hermes_events_to_actf(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
                 bool(message.get("is_error")),
             )
         elif role == "user":
-            message["content"] = _text(message.get("content"))
+            value = message.get("content")
+            if isinstance(value, list) and any(isinstance(b, dict) and b.get("type") == "image_url" for b in value):
+                message["content"] = _normalize_tool_content(value)
+            else:
+                message["content"] = _text(value)
         else:
             raise ValueError(f"unsupported Hermes message role: {role}")
         rows.append(

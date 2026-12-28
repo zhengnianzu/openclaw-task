@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
@@ -361,9 +362,29 @@ def _check_reply(step, index):
         raise SFTConversionError(f"第 {index + 1} 步回复未正常结束（{reason}）")
 
 
-def build_segments(steps, calls):
+def _storage_mask(raw, saved):
+    """OpenClaw 存储脱敏只替换字符串片段，键和未遮盖的内容必须一致。"""
+    if raw == saved:
+        return True
+    if isinstance(raw, dict) and isinstance(saved, dict):
+        return raw.keys() == saved.keys() and all(_storage_mask(raw[k], v) for k, v in saved.items())
+    if not isinstance(raw, str) or not isinstance(saved, str) or len(saved) > len(raw):
+        return False
+    parts = re.split(r"\*\*\*|…", saved)
+    if len(parts) == 1 or not raw.startswith(parts[0]) or not raw.endswith(parts[-1]):
+        return False
+    pos = len(parts[0])
+    for part in parts[1:-1]:
+        at = raw.find(part, pos + 1)
+        if at < 0:
+            return False
+        pos = at + len(part)
+    return pos < len(raw) - len(parts[-1])
+
+
+def build_segments(steps, calls, *, jiuwen=False, openclaw=False):
     """逐次核对主会话响应。全部步骤匹配后才允许写文件，避免把半条轨迹交给训练。"""
-    windows = []
+    windows, masked = [], {}
     seen = set()
     for i, (call_id, request, reply, anthropic, boundary) in enumerate(calls):
         if i >= len(steps) or not call_id or call_id in seen:
@@ -381,7 +402,19 @@ def build_segments(steps, calls):
                 raise SFTConversionError(f"第 {i + 1} 步 Codex 缺少工具定义")
         else:
             target, = _captured_messages([reply], anthropic)
-            same_calls = _same_calls(target.get("tool_calls", []), expected.get("tool_calls", []))
+            sent, recorded = target["tool_calls"], expected.get("tool_calls", [])
+            if openclaw:
+                if target["content"] == expected["content"] + "\n\n[[reply_to_current]]":
+                    target["content"] = expected["content"]
+                for call, native in zip(sent, recorded):
+                    cid = call["id"].replace("_", "")
+                    fn, args = call["function"], native["arguments"]
+                    if cid == native["id"].replace("_", "") and fn["name"] == native["name"]:
+                        raw = json.loads(fn["arguments"])
+                        if raw != args and _storage_mask(raw, args):
+                            fn["arguments"] = _arguments_json(args, "arguments")
+                            masked[cid] = fn["name"], raw, fn["arguments"]
+            same_calls = _same_calls(sent, recorded)
             messages = request["messages"]
             if anthropic:
                 if request.get("system"):
@@ -389,12 +422,34 @@ def build_segments(steps, calls):
                 tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
                           "parameters": t.get("input_schema", {})}} for t in tools]
             prompt = list(_captured_messages(messages, anthropic))
+            # 后续请求重放的是未脱敏参数，不能让它覆盖已核对的脱敏版本。
+            if masked:
+                for msg in prompt:
+                    for call in msg.get("tool_calls", ()):
+                        saved = masked.get(call["id"].replace("_", ""))
+                        if saved:
+                            name, raw, safe = saved
+                            fn = call["function"]
+                            if fn["name"] != name or json.loads(fn["arguments"]) not in (raw, json.loads(safe)):
+                                raise SFTConversionError("脱敏工具重放参数不匹配")
+                            fn["arguments"] = safe
         if target["role"] != "assistant" or target["content"] != expected["content"] or not same_calls:
             raise SFTConversionError(f"第 {i + 1} 步与代理响应不一致")
         target["reasoning_content"] = expected.get("reasoning_content", target["reasoning_content"])
         if not prompt or not isinstance(tools, list):
             raise SFTConversionError("分段缺少真实输入或工具定义格式异常")
         change = _window_break(windows[-1][1], prompt, tools) if windows and not boundary else None
+        # Jiuwen 每轮将相同的纯文本提醒移到末尾。固定在本段首个目标前，仍校验完整历史。
+        if jiuwen and change and prompt[-1]["role"] == "user":
+            previous = windows[-1][1]
+            pos = previous["target_start_index"] - 1
+            text = prompt[-1]["content"]
+            if (pos < len(prompt) - 1 and prompt[-1] == previous["messages"][pos]
+                    and isinstance(text, str) and text.startswith("<system-reminder>")
+                    and text.rstrip().endswith("</system-reminder>")):
+                aligned = prompt[:pos] + [prompt[-1]] + prompt[pos:-1]
+                if _window_break(previous, aligned, tools) is None:
+                    prompt, change = aligned, None
         if not windows or boundary or change:
             meta = {"path": f"sft_segments/{len(windows)+1:04d}.json", "window_index": len(windows),
                     "boundary_source": "native_boundary" if boundary else "observed_context_change" if change else "initial",
