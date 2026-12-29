@@ -75,14 +75,16 @@ def _roller_segments(task, sample):
     sid = (header.get("session_id") or header.get("id") or (header.get("payload") or {}).get("id")
            or path.stem.removeprefix("session_"))
     windows = trace.get("sft_segments") or [{"path": trace["sft"]}]
-    incomplete = False
+    conversion = info.get("runtime", {}).get("trajectory_conversion", {})
+    incomplete = conversion.get("status") == "partial"
     if windows[0]["path"]:
         # 长会话按窗口读取，避免同时持有两份完整的分段消息。
         records = (json.loads((sample / meta["path"]).read_bytes()) for meta in windows)
     else:
         # 窗口校验失败时，线性 ACTF 不能还原摘要或被改写的工具结果。
-        error = info.get("runtime", {}).get("trajectory_conversion", {}).get("error", "")
-        if info["harness"] in {"codex", "taichu"} and error.startswith(("压缩会话", "SFT 校验失败")):
+        error = conversion.get("error", "")
+        if error and (info["harness"] in {"openclaw-tui", "opencode", "jiuwenswarm-dev"}
+                      or info["harness"] in {"codex", "taichu"} and error.startswith(("压缩会话", "SFT 校验失败"))):
             raise ValueError(error)
         pairs, incomplete = _actf_windows(task, sample, info, sid)
         windows, records = zip(*pairs)
@@ -113,7 +115,10 @@ def _roller_segments(task, sample):
 
         messages = data["messages"]
         for index, msg in enumerate(messages):
-            msg["content"] = pg._tool_result_text(msg["content"])
+            content = msg["content"]
+            if not (isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "image_url"
+                                                      for b in content)):
+                msg["content"] = pg._tool_result_text(content)
             if msg["role"] != "assistant":
                 continue
             if index < data.get("target_start_index", 0):
@@ -128,6 +133,9 @@ def _roller_segments(task, sample):
                     fn["name"] = fn.pop("namespace") + "." + fn["name"]
 
         system = messages.pop(0)["content"] if messages[0]["role"] == "system" else ""
+        # Jiuwen 压缩后的摘要可能是第二条 system，按原顺序保留在系统提示词中。
+        while messages and messages[0]["role"] == "system":
+            system += "\n\n" + messages.pop(0)["content"]
         if request_system is not None:
             system = pg._tool_result_text(request_system)
         # Hermes 将摘要写在历史助手消息中。按附件的压缩格式把摘要放在窗口开头，保留同条工具调用。
@@ -254,12 +262,12 @@ def export_panguml(stats: dict, task: Path, output: Path) -> None:
                         matched.add(index)
             else:
                 path, sid, segments, contexts, incomplete = _roller_segments(task, source)
-                truncated = {0} if incomplete else set()  # ACTF 回退只有一个窗口。
+                truncated = set(range(len(segments))) if incomplete else set()
             labels = pg.classify_segments(segments)
             # DSH 会在问题后追加技能提醒，Codex 会在问题前附带运行环境。仅在匹配时去掉这些包装。
             for seg in segments:
                 for msg in seg.messages:
-                    if msg["role"] == "user":
+                    if msg["role"] == "user" and isinstance(msg["content"], str):
                         text = msg["content"].strip()
                         if stats["harness"] == "codex" and text.startswith("<environment_context>") and "</environment_context>" in text:
                             text = text.partition("</environment_context>")[2].strip()
@@ -283,7 +291,8 @@ def export_panguml(stats: dict, task: Path, output: Path) -> None:
                 continue
             # 不拼接附件的示例提示词。只还原从原始用户消息中提取到的提醒。
             record["messages"][0]["content"] = system
-            record["messages"][1]["content"] = (segment.source_reminder or "") + segment.messages[0]["content"]
+            first = segment.messages[0]["content"]
+            record["messages"][1]["content"] = first if isinstance(first, list) else (segment.source_reminder or "") + first
             meta = record["meta_info"]
             if meta["session_id"] != sid:
                 meta["session_id"] = sid

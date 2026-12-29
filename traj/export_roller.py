@@ -1,6 +1,6 @@
 """任务统计完成后，直接从沙箱主会话和 logs_proxy 生成 Roller 产物。
 
-支持 OpenClaw、OpenClaw TUI、Hermes、Claude Code、Codex、Pi、DSH 和 TaiChu。
+支持 OpenClaw、OpenClaw TUI、Hermes、Claude Code、Codex、Pi、DSH、TaiChu、OpenCode 和 Jiuwen Dev。
 原生 JSONL 直接复制，SQLite 按序还原，Hermes 和 DSH 转为事件流。
 普通和分段 SFT 分开汇总，只有核实过的真实上下文才能进入训练样本。
 """
@@ -33,6 +33,7 @@ _RAW_SCHEMAS = {
     "openclaw": "openclaw-session-jsonl", "hermes": "roller.hermes-events/v1",
     "claude-code": "claude-code-session-jsonl", "codex": "codex-session-jsonl",
     "pi": "pi-session-jsonl", "dsh": "roller.deepseek-events/v1",
+    "opencode": "roller.chat-events/v1", "jiuwenswarm-dev": "roller.chat-events/v1",
 }
 
 
@@ -573,8 +574,108 @@ def _taichu(path: Path):
     return actf, model, reason, path
 
 
+def _jiuwen_rounds(path: Path):
+    """history.json 实际为 JSONL。按原生轮次核对工具 ID 或最终回复，排除旁路请求。"""
+    rounds = []
+    with path.open("rb") as stream:
+        for event in map(json.loads, stream):
+            kind = event.get("event_type")
+            if kind == "chat.usage_metadata":
+                usage = event.get("metadata", {}).get("usage_metadata", {})
+                rounds.append((usage.get("input_tokens"), usage.get("output_tokens")))
+            elif kind == "chat.tool_call":
+                if not rounds:
+                    raise ValueError("Jiuwen 工具调用缺少对应的模型轮次")
+                # 同一轮可能先输出 chat.final 文本，再调用工具，按工具 ID 匹配整轮。
+                if not isinstance(rounds[-1], list):
+                    rounds[-1] = []
+                rounds[-1].append(event["tool_call"]["tool_call_id"])
+            elif kind == "chat.final" and rounds and isinstance(rounds[-1], tuple):
+                rounds[-1] = event["content"]
+    return rounds
+
+
 def _convert(task: Path, kind: str, path: Path, sid: str, tmp: Path, captured: list):
     """返回 ACTF、模型名、跳过 SFT 的原因和轨迹来源（文件路径或还原后的事件列表）。"""
+    if kind in {"opencode", "jiuwenswarm-dev"}:
+        rounds = _jiuwen_rounds(path) if kind == "jiuwenswarm-dev" else None
+        events, pending = [], set()
+        model = retry = stop = None
+        for row in _proxy_rows(task):
+            req = row["req"]
+            if not row["path"].split("?")[0].endswith("/chat/completions"):
+                continue
+            if kind == "opencode":
+                # 标题生成和主任务共用 session id，但没有主任务的工具定义。
+                if (row.get("headers") or {}).get("x-session-id") != sid or not req.get("tools"):
+                    continue
+            response = _chat_response(row["res"])
+            if not response:
+                if pending:
+                    retry = req["messages"]
+                continue
+            choice = response["choices"][0]
+            reply = choice["message"]
+            ids = [c["id"] for c in reply.get("tool_calls") or []]
+            finish = choice.get("finish_reason")
+            if rounds is not None:
+                if len(captured) == len(rounds):
+                    break
+                expected = rounds[len(captured)]
+                if isinstance(expected, list):
+                    # 并行工具的原生事件可能乱序，实际训练顺序仍取代理响应。
+                    if sorted(expected) != sorted(ids):
+                        if pending and ids:
+                            retry = req["messages"]
+                        continue
+                elif isinstance(expected, tuple):
+                    # 只有用量、没有原生回复时，用主请求的双向 token 数定位边界，不训练该轮。
+                    usage = response.get("usage") or {}
+                    if (not req.get("tools") or None in expected
+                            or expected != (usage.get("prompt_tokens"), usage.get("completion_tokens"))):
+                        continue
+                    stop = "missing_reply"
+                elif ids or not reply.get("content") or not expected:
+                    continue
+                elif expected != reply["content"]:
+                    # 仅识别 Jiuwen 附加的重试和待办提示，不把提示写入模型回复。
+                    text = re.sub(r"^(?:\n\n⚠️ 模型调用异常 \[流式超时\]，将在 [\d.]+ 秒后进行第 \d+/\d+ 次重试\.\.\.)+", "", expected)
+                    if text.partition("\n\n本轮仍未完成的待办：")[0] != reply["content"]:
+                        continue
+            if finish in {"length", "max_tokens"}:
+                stop = finish
+            elif finish not in {"stop", "tool_calls"}:
+                raise ValueError("主会话回复未完整结束")
+            messages = req["messages"]
+            # 仅投影本轮新增消息。完整的历史窗口由 build_segments 按请求重新读取。
+            start = next((i + 1 for i in range(len(messages) - 1, -1, -1)
+                          if messages[i]["role"] == "assistant"), 0)
+            if not events:
+                model = req["model"]
+                events.append({"session_id": sid, "type": "request", "tools": req.get("tools", []),
+                               "messages": [m for m in messages if m["role"] == "system"]})
+            new = [m for m in messages[start:] if m["role"] in {"user", "tool"}]
+            # 重试可能插入无工具的 assistant。只复用两次请求都有的同一批结果。
+            if retry and not any(m["role"] == "tool" for m in new):
+                previous = [m for m in retry if m["role"] == "tool" and m["tool_call_id"] in pending]
+                if previous == [m for m in messages[:start] if m["role"] == "tool" and m["tool_call_id"] in pending]:
+                    new = previous + new
+            retry = None
+            results = [m["tool_call_id"] for m in new if m["role"] == "tool"]
+            if len(results) != len(pending) or set(results) != pending or (not stop and len(ids) != len(set(ids))):
+                raise ValueError("工具调用与下一轮结果不匹配")
+            if stop:
+                events.extend({"type": "message", "message": m} for m in new if m["role"] == "tool")
+                break
+            pending = set(ids)
+            events.extend({"type": "message", "message": m} for m in new)
+            created = response.get("created")
+            events.append({"type": "message", "message": reply, "usage": response.get("usage"),
+                           "finish_reason": choice["finish_reason"], "timestamp": created * 1000 if created else None})
+            captured.append((row["id"], reply, None))
+        if not captured or (rounds is not None and not stop and len(captured) != len(rounds)):
+            raise ValueError("主会话与代理记录无法逐轮匹配")
+        return hermes_events_to_actf(events), model, stop, events
     if kind == "openclaw":
         return _openclaw(task, path, sid, tmp)
     if kind == "hermes":
@@ -661,9 +762,55 @@ def _convert(task: Path, kind: str, path: Path, sid: str, tmp: Path, captured: l
     return actf, model, reason, path
 
 
-def _segment_calls(task, trace, steps, kind):
+def _segment_calls(task, trace, steps, kind, *, prefix=False):
     """按主会话响应 ID 读取真实请求。流式处理，避免同时载入所有带图片的请求。"""
     if kind == "taichu":
+        # 账本省略图片或脱敏参数时，只采用逐轮核对过的真实请求。
+        with trace.open("rb") as stream:
+            omitted = any(b"[image payload omitted]" in line for line in stream)
+        redacted = any(isinstance(v, dict) and v.get("redacted") is True
+                       for step in steps for c in step["assistant_content"]["tool_calls"] if c["name"] == "edit"
+                       for edit in c["arguments"].get("edits", [c["arguments"]])
+                       for v in (edit.get("old_text"), edit.get("new_text")))
+        if omitted or redacted:
+            matched = 0
+            for row in _proxy_rows(task):
+                if not row["path"].split("?")[0].endswith("/chat/completions"):
+                    continue
+                response = _chat_response(row["res"])
+                if not response:
+                    continue
+                choice = response["choices"][0]
+                reply = choice["message"]
+                expected = steps[matched]["assistant_content"]
+                ids = [c["id"] for c in reply.get("tool_calls") or []]
+                if ids != [c["id"] for c in expected["tool_calls"]] or (
+                        not ids and reply.get("content") != expected["content"]):
+                    continue
+                if choice.get("finish_reason") not in {"stop", "tool_calls"}:
+                    raise SFTConversionError("TaiChu 代理回复未完整结束")
+                # 仅还原同一 edit 调用中类型、长度都吻合的脱敏字段，其余参数仍逐项校验。
+                for call, tool in zip(reply.get("tool_calls") or [], expected["tool_calls"]):
+                    fn = call["function"]
+                    if fn["name"] != "edit" or tool["name"] != "edit":
+                        continue
+                    args, raw = tool["arguments"], json.loads(fn["arguments"])
+                    # TaiChu 账本只保存 schema 内的字段。同一调用保留模型实际传入的参数，包括失败的编辑。
+                    if set(args) == {"path"} and args["path"] == raw.get("path"):
+                        args.update({k: raw[k] for k in ("oldText", "newText") if k in raw})
+                    for edit, original in zip(args.get("edits", [args]), raw.get("edits", [raw])):
+                        if "all" in original and "all" not in edit and "edits" in args:
+                            edit["all"] = original["all"]
+                        for key in ("old_text", "new_text"):
+                            text = original.get(key)
+                            if (isinstance(text, str)
+                                    and edit.get(key) == {"redacted": True, "kind": "string", "chars": len(text)}):
+                                edit[key] = text
+                yield row["id"], row["req"], reply, False, None
+                matched += 1
+                if matched == len(steps):
+                    return
+            raise SFTConversionError(f"TaiChu 仅匹配 {matched}/{len(steps)} 次调用")
         # 即使没有 context_compaction，TaiChu 也可能把旧工具结果改成节选。
         # 逐次使用账本中的真实输入，按 attempt_id 配对，检查点不算新回复。
         request = boundary = None
@@ -714,6 +861,10 @@ def _segment_calls(task, trace, steps, kind):
                 if boundary:
                     boundaries[ids[-1]] = boundary
                     boundary = None
+                if prefix and len(ids) == len(steps):
+                    break
+            elif prefix and msg.get("role") == "assistant":
+                raise SFTConversionError("截断前的回复缺少响应 ID")
         elif kind == "dsh":
             native = event.get("payload", {}).get("event", {})
             if native.get("type") == "assistant/message":
@@ -807,6 +958,12 @@ def _sessions(stats: dict, task: Path, codex_children=None):
         if not agent["trajectory"]:
             continue
         path = Path(agent["trajectory"]).resolve()
+        if kind == "opencode":
+            with _open_db(path) as db:
+                for sid, in db.execute("SELECT id FROM session WHERE agent=? AND parent_id IS NULL",
+                                       (agent["agent"],)):
+                    yield path, sid
+            continue
         if path.suffix == ".sqlite":
             with _open_db(path) as db:
                 for sid, in db.execute("SELECT DISTINCT session_id FROM transcript_events ORDER BY session_id"):
@@ -880,7 +1037,7 @@ def _sessions(stats: dict, task: Path, codex_children=None):
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
                     continue  # 相邻文件可能未写完，不能影响已有主会话。
         for candidate in sorted(paths):
-            sid = ""
+            sid = candidate.parent.name if kind == "jiuwenswarm-dev" else ""
             if kind == "pi":
                 with candidate.open("rb") as stream:
                     sid = json.loads(stream.readline())["id"]
@@ -980,7 +1137,7 @@ def _sample_usage(kind: str, steps: list, sample: Path, sid: str) -> dict:
     return usage
 
 
-def export_roller(stats: dict, task: Path, output: Path) -> None:
+def export_roller(stats: dict, task: Path, output: Path, *, allow_valid_prefix=True) -> None:
     """从任务目录读取代理记录，按主轨迹转换，最后汇总通过校验的 SFT。"""
     kind = stats["harness"]
     if kind == "openclaw-tui":
@@ -1015,26 +1172,58 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
             if not steps and kind != "pi":
                 raise ValueError("缺少有效的 Assistant 消息")
             # 有效轨迹不一定适合训练。缺少上下文或最后一轮仍在等工具结果时保留 ACTF。
-            windows = []
-            if reason in (None, "上下文已压缩") and steps and (
+            windows, sft = [], None
+            cut = stop = None
+            if (allow_valid_prefix and kind in {"opencode", "jiuwenswarm-dev"}
+                    and reason in {"length", "max_tokens", "missing_reply"}):
+                cut, stop, reason = len(steps), reason, None
+            if (allow_valid_prefix and stats["harness"] == "openclaw-tui"
+                    and reason in (None, "上下文已压缩", "会话异常终止")):
+                # 空的 length 回复会被 ACTF 略过，截断位置以原生事件为准。
+                replies = (e["message"] for e in read_jsonl(sample / "trace.jsonl")
+                           if e.get("type") == "message" and e["message"].get("role") == "assistant")
+                for j, reply in enumerate(replies):
+                    if reply.get("stopReason", reply.get("stop_reason")) in {"length", "max_tokens"}:
+                        cut, stop = j, reply.get("stopReason", reply.get("stop_reason"))
+                        if not cut:
+                            reason = "首轮回复截断"
+                        break
+            if not cut and reason in (None, "上下文已压缩") and steps and (
                 steps[-1]["assistant_content"].get("tool_calls")
                 or steps[-1]["metric"].get("stop_reason") in INCOMPLETE_STOPS
             ):
                 reason = "会话未正常收尾"
             try:
-                if kind == "taichu" or (reason == "上下文已压缩" and kind in {"claude-code", "openclaw", "dsh"}):
+                if cut and kind == "openclaw":
+                    # 工具调用丢失时，只保留此前已闭合的步骤。原始 ACTF 保持完整。
+                    for j, step in enumerate(steps[:cut]):
+                        calls = [c["id"] for c in step["assistant_content"]["tool_calls"]]
+                        results = [r["toolCallId"] for r in step["observation"]]
+                        if len(set(calls)) != len(calls) or len(calls) != len(results) or set(calls) != set(results):
+                            if not j:
+                                raise SFTConversionError("首轮工具调用与结果未一一对应")
+                            cut, stop = j, "tool_mismatch"
+                            break
+                    steps = steps[:cut]
+                    captured = _segment_calls(task, sample / "trace.jsonl", steps, kind, prefix=True)
+                    reason = None
+                elif kind == "taichu" or (reason == "上下文已压缩" and kind in {"claude-code", "openclaw", "dsh"}):
                     captured = _segment_calls(task, sample / "trace.jsonl", steps, kind)
-                elif kind == "codex" and captured:
+                elif kind in {"codex", "opencode", "jiuwenswarm-dev"} and captured:
                     # 长会话的每次请求都带着旧上下文，只缓存响应，按请求 ID 逐条读取输入。
                     replies = {rid: (reply, boundary) for rid, reply, boundary in captured}
                     captured = ((rid, row["req"], replies[rid][0], False, replies[rid][1])
                                 for row in _proxy_rows(task) if (rid := row.get("id")) in replies)
                 if captured and reason in (None, "上下文已压缩"):
-                    windows = build_segments(steps, captured)
-                    if len(windows) == 1 and not reason:
+                    windows = build_segments(steps, captured, jiuwen=kind == "jiuwenswarm-dev",
+                                             openclaw=stats["harness"] == "openclaw-tui")
+                    if len(windows) == 1 and not cut and kind in {"opencode", "jiuwenswarm-dev", "taichu"}:
+                        _, sft = windows.pop()
+                        sft.pop("target_start_index")
+                    elif len(windows) == 1 and not reason and not cut:
                         windows = []
                     reason = None
-                if not reason and not windows:
+                if not reason and not windows and sft is None:
                     sft = actf_to_sft(actf)
             except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
                 reason = f"SFT 校验失败：{exc}"
@@ -1068,6 +1257,9 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
             except (ValueError, TypeError):
                 pass  # 时间格式异常或时区不一致时保留原值，不推算耗时。
         runtime = {}
+        if cut and windows:
+            runtime["trajectory_conversion"] = {"status": "partial", "retained_steps": cut,
+                                                "stop_reason": stop}
         if reason:
             runtime["trajectory_conversion"] = {"status": "unavailable", "target": "sft", "error": reason}
         info = {
@@ -1086,7 +1278,7 @@ def export_roller(stats: dict, task: Path, output: Path) -> None:
         }
         # 附加信息写入失败时，仍要汇总已生成的训练样本并继续处理下一会话。
         try:
-            info["usage"] = _sample_usage(kind, steps, sample, sid)
+            info["usage"] = _sample_usage(kind, actf["steps"], sample, sid)
             atomic_write_json(sample / "info.json", info)
             children = _subagent_events(kind, path, steps, codex_children)
             first = next(children, None)

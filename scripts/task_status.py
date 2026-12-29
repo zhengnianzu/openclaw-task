@@ -54,7 +54,10 @@ RUN_LOG_PATH = "/home/ma-user/workspace/workdir/run.log"
 WIN_RUN_LOG_PATH = r"C:\Users\win11admin\workspace\workdir\run.log"
 EVALUATOR_USE_LOG = LOGS_DIR / "evaluator_use.log"
 # 支持 Roller / PanguML 导出的 harness；scripts/step_reformat.py 共用这份名单。
-EXPORT_HARNESSES = frozenset({"openclaw", "openclaw-tui", "hermes", "claude-code", "codex", "pi", "dsh", "taichu"})
+EXPORT_HARNESSES = frozenset({
+    "openclaw", "openclaw-tui", "hermes", "claude-code", "codex", "pi", "dsh", "taichu",
+    "opencode", "jiuwenswarm-dev",
+})
 
 # ============================================================================
 # 通用工具
