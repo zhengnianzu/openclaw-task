@@ -35,6 +35,7 @@ from claude_agent_sdk import (
 
 from src.api_health import api_error_status, log_api_retry, wait_for_api_if_needed
 from src.workspace import BaseWorkspaceManager, copy_path
+from src.workspace_guard import make_shim as make_workspace_shim
 from src.config import AgentModelConfig, warn_agent_model_conflict
 
 logger = logging.getLogger("harness_automation")
@@ -932,6 +933,24 @@ class ClaudecodeAgentManager:
             logger.info(
                 "设置 Agent: %s | 小模型环境: %s", agent_name, filled
             )
+
+        # workspace 边界：claude CLI 及其子进程只能读写 agent workspace；
+        # ~/.claude（配置/session/workspace 根）与 ~/.claude.json（全局状态）
+        # 放行，workspace 根只读（evaluator 需要读主 agent 的产物）。
+        claude_home = Path("~/.claude").expanduser()
+        claude_state = Path("~/.claude.json").expanduser()
+        if not claude_state.exists():
+            # 让 Landlock 规则能挂到该文件上；缺失时给一个合法的空 JSON。
+            try:
+                claude_state.write_text("{}\n", encoding="utf-8")
+            except OSError:
+                pass
+        extra_options["cli_path"] = make_workspace_shim(
+            self.client.platform.cli_path,
+            workspace,
+            ro_roots=[self.workspace_manager.base_dir],
+            rw_roots=[claude_home, claude_state],
+        )
 
         self.client.register_agent_defaults(
             agent_name=agent_name,

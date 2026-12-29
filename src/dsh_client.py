@@ -22,6 +22,8 @@ from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.dsh_stream_bridge import DshNonstreamBridge
 from src.workspace import BaseWorkspaceManager, copy_path
+from src.workspace_guard import enabled as workspace_guard_enabled
+from src.workspace_guard import make_shim as make_workspace_shim
 
 logger = logging.getLogger("harness_automation")
 
@@ -191,6 +193,29 @@ def _load_credentials(dsh_home: Path) -> Dict[str, str]:
             if isinstance(v, (str, int)):
                 merged[str(k)] = str(v)
     return merged
+
+
+def _guarded_launch_args(
+    workspace: Path, dsh_home: Path
+) -> Optional[tuple[str, ...]]:
+    """把 DSH runtime 启动参数包成 workspace 边界 shim。"""
+    if not workspace_guard_enabled():
+        return None
+    try:
+        from deepseek_harness_runtime import resolve_bundled_launch_args
+
+        base = resolve_bundled_launch_args()
+    except Exception as exc:  # 解析失败时不阻断，退回默认启动
+        logger.warning("DSH runtime 启动参数解析失败，跳过 workspace 边界: %s", exc)
+        return None
+    if not base:
+        return None
+    try:
+        shim = make_workspace_shim(base[0], workspace, rw_roots=[dsh_home])
+    except Exception as exc:
+        logger.warning("DSH workspace 边界 shim 创建失败: %s", exc)
+        return None
+    return (shim, *base[1:])
 
 
 def _build_env(
@@ -379,6 +404,12 @@ class DshAgent:
             "patches": tuple(str(path) for path in self._client.patches),
             "env": env,
         }
+
+        # workspace 边界：DSH runtime 及其工具子进程只能读写 workspace；
+        # ~/.dsh（配置/skills/session）放行。
+        guarded = _guarded_launch_args(cwd, self._client.dsh_home)
+        if guarded:
+            kwargs["launch_args_override"] = guarded
 
         self._harness = DeepSeekHarness(**kwargs)
         logger.info(

@@ -44,6 +44,7 @@ from typing import Any, Optional
 
 from src.api_health import execute_with_api_recovery
 from src.workspace import BaseWorkspaceManager, copy_path
+from src.workspace_guard import wrap_command as wrap_workspace_guard
 
 logger = logging.getLogger("harness_automation")
 
@@ -491,6 +492,24 @@ class TaichuAgent:
 
             evidence_dir = self._new_evidence_dir()
             command = self._build_command(query_text, evidence_dir, opts)
+
+            # workspace 边界：CLI 及其子进程只能读写 workspace；
+            # agent 自己的实例目录（session/meta/config）与 evidence 目录放行，
+            # 其余 agent 实例只读（evaluator 需要读主 agent 的产物）。
+            paths = self.client.paths
+            command = wrap_workspace_guard(
+                command,
+                paths.shared_workspace(self.agent_name),
+                ro_roots=[
+                    paths.config_file.parent,
+                    paths.home / "tools",
+                    paths.user_root / "agent_instances",
+                ],
+                rw_roots=[
+                    paths.agent_root(self.agent_name),
+                    evidence_dir,
+                ],
+            )
 
             try:
                 self._process = await asyncio.create_subprocess_exec(

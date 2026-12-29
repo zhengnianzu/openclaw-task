@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 from src.api_health import log_api_retry, wait_for_api_if_needed
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
+from src.workspace_guard import wrap_command as wrap_workspace_guard
 
 logger = logging.getLogger("harness_automation")
 
@@ -353,6 +354,14 @@ class OpenCodeAgent:
         env["HOME"] = str(self._workspace.parent)
         if self._client.platform.name == "windows":
             env["USERPROFILE"] = str(self._workspace.parent)
+
+        # workspace 边界：opencode 及其子进程只能读写 workspace；
+        # HOME(=workspace 父级) 放行，opencode 的配置/session 存储都在这里。
+        command = wrap_workspace_guard(
+            command,
+            self._workspace,
+            rw_roots=[self._workspace.parent],
+        )
 
         # start_new_session=True: 创建独立进程组,便于用 os.killpg 清理子进程树
         try:

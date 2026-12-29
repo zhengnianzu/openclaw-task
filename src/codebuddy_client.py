@@ -22,6 +22,7 @@ import dataclasses
 import logging
 import os
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +50,8 @@ from src.api_health import (
 )
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
+from src.workspace_guard import enabled as workspace_guard_enabled
+from src.workspace_guard import make_shim as make_workspace_shim
 
 logger = logging.getLogger("harness_automation")
 
@@ -61,6 +64,22 @@ _CB_TRANSCRIPT_FLUSH_GRACE_SECONDS = 1.0
 _CB_DISCONNECT_TIMEOUT_SECONDS = 10.0
 _CB_FORCE_KILL_WAIT_SECONDS = 3.0
 _CB_CONNECT_TIMEOUT_SECONDS = 120.0
+
+
+def _resolve_codebuddy_cli() -> Optional[str]:
+    """解析 CodeBuddy SDK 实际会用的 CLI（默认是包内 codebuddy-headless）。"""
+    env_path = os.environ.get("CODEBUDDY_CODE_PATH")
+    if env_path and Path(env_path).exists():
+        return env_path
+    try:
+        from codebuddy_agent_sdk._binary import try_cli_path
+
+        found = try_cli_path()
+        if found:
+            return str(found)
+    except Exception:
+        pass
+    return shutil.which("codebuddy-headless") or shutil.which("codebuddy")
 
 
 class CodebuddyHarnessError(RuntimeError):
@@ -298,6 +317,18 @@ class CodebuddyAgent:
             "cwd": str(self._ensure_session_cwd()),
             "env": self._build_env(),
         }
+        # workspace 边界：包住 SDK 实际使用的 CLI（默认是包内 codebuddy-headless）。
+        if workspace_guard_enabled():
+            real = _resolve_codebuddy_cli()
+            if real:
+                try:
+                    kwargs["codebuddy_code_path"] = make_workspace_shim(
+                        real,
+                        self._ensure_session_cwd(),
+                        rw_roots=[Path("~/.codebuddy").expanduser()],
+                    )
+                except Exception as exc:
+                    logger.warning("CodeBuddy workspace 边界 shim 创建失败: %s", exc)
         if self._defaults.model:
             kwargs["model"] = self._defaults.model
         if self._defaults.system_prompt:

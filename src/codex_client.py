@@ -21,6 +21,7 @@ from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
+from src.workspace_guard import make_shim as make_workspace_shim
 
 logger = logging.getLogger("harness_automation")
 
@@ -387,12 +388,35 @@ class CodexClient:
             raise CodexHarnessError("CodexClient 尚未启动")
         return self._sdk
 
+    def _guarded_codex_bin(self) -> Optional[str]:
+        """把 codex 可执行文件包成 workspace 边界 shim；找不到时返回 None。"""
+        real = shutil.which("codex")
+        if not real:
+            return None
+        try:
+            return make_workspace_shim(
+                real,
+                self.codex_home,
+                rw_roots=[self.codex_home],
+            )
+        except Exception as exc:  # 边界不可用时不阻断启动
+            logger.warning("Codex workspace 边界 shim 创建失败: %s", exc)
+            return None
+
     async def __aenter__(self) -> "CodexClient":
-        config = CodexConfig(
-            env={"CODEX_HOME": str(self.codex_home.resolve())},
-            client_name="openclaw_task_harness",
-            client_title="OpenClaw Task Harness",
-        )
+        # workspace 边界：codex app-server 及其全部子进程只读写 ~/.codex
+        # （含各 agent workspace 与配置）；其他任务数据/答案不可见。
+        guarded_bin = self._guarded_codex_bin()
+        config_kwargs: Dict[str, Any] = {
+            "env": {"CODEX_HOME": str(self.codex_home.resolve())},
+            "client_name": "openclaw_task_harness",
+            "client_title": "OpenClaw Task Harness",
+        }
+        if guarded_bin:
+            config_kwargs["codex_bin"] = guarded_bin
+            # app-server 不要以 repo 为 cwd 启动；thread cwd 仍由 thread_start 指定。
+            config_kwargs["cwd"] = str(self.codex_home.resolve())
+        config = CodexConfig(**config_kwargs)
         sdk = AsyncCodex(config=config)
         try:
             await sdk.__aenter__()

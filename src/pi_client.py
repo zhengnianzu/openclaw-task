@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
+from src.workspace_guard import wrap_command as wrap_workspace_guard
 
 logger = logging.getLogger("harness_automation")
 
@@ -198,6 +199,16 @@ class PiAgent:
             command.extend(
                 ["--append-system-prompt", self._defaults.system_prompt]
             )
+
+        # workspace 边界：pi 及其子进程只能读写 workspace；
+        # ~/.pi/agent 放行（配置/skills/session 落盘）；
+        # ~/.pi/workspace 只读，供 evaluator 读取主 agent 产物。
+        command = wrap_workspace_guard(
+            command,
+            session_cwd,
+            ro_roots=[Path("~/.pi/workspace").expanduser()],
+            rw_roots=[Path("~/.pi/agent").expanduser()],
+        )
 
         process = await asyncio.create_subprocess_exec(
             *command,
