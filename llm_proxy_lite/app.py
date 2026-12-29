@@ -254,12 +254,16 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
     stream_status = None
     if stream_done is not None:
         cancelled = isinstance(error_message, (asyncio.CancelledError, GeneratorExit))
-        if (status or 0) < 400 and (error_message is None or cancelled):
+        # 已收到完整结束标记，上游随后异常关闭 HTTP 连接，仍计为成功。
+        if (stream_done and status == 200 and isinstance(error_message, httpx.RemoteProtocolError)
+                and "incomplete chunked read" in str(error_message)):
+            stream_status = "SUCCESS_UPSTREAM_CLOSED"
+        elif (status or 0) < 400 and (error_message is None or cancelled):
             if stream_done:
                 stream_status = "SUCCESS_CLIENT_CLOSED" if cancelled else "SUCCESS"
             else:
                 stream_status = "STREAM_CANCELLED" if cancelled else "INCOMPLETE_STREAM"
-        success = success and stream_status in ("SUCCESS", "SUCCESS_CLIENT_CLOSED")
+        success = success and stream_status in ("SUCCESS", "SUCCESS_CLIENT_CLOSED", "SUCCESS_UPSTREAM_CLOSED")
     trace = {
         "ts": ts, "id": state.request_id,
         "sandbox_id": SANDBOX_ID,
