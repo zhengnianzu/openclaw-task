@@ -19,6 +19,12 @@ from typing import Any, Dict, List, Optional
 
 from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
+from src.eval_isolation import (
+    allocate_isolated_eval_dir,
+    cleanup_isolated_eval_dir,
+    is_evaluator_agent,
+    purge_dir_contents,
+)
 from src.workspace import BaseWorkspaceManager, copy_path
 
 logger = logging.getLogger("harness_automation")
@@ -146,6 +152,7 @@ class PiAgent:
         self._stderr_lines: List[str] = []
         self._request_number = 0
         self._lock = asyncio.Lock()
+        self._eval_session_dir: Optional[Path] = None
 
     async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
         """持续排空子进程 stderr，并保留最近内容供异常信息使用。"""
@@ -180,14 +187,19 @@ class PiAgent:
         # 同一 agent 的多个 session 串行执行,无需文件级隔离,直接用模板 workspace
         # 作为 cwd(session 间上下文靠 RPC 子进程内存区分,不靠磁盘目录)。
         session_cwd = self._defaults.cwd
-        # 通过 --session-dir 把每次运行的会话历史落盘到统一目录,便于事后审计;
-        # pi 会自动生成 session UUID 并在该目录下建 <uuid>/session.jsonl。
+        # TEAM-455 P1: Evaluator 使用独立 0700 临时 session 目录,彻底脱离 ~/.pi/agent/sessions。
+        if is_evaluator_agent(self.agent_name, self.session_name):
+            if self._eval_session_dir is None:
+                self._eval_session_dir = allocate_isolated_eval_dir("eval_pi_")
+            session_dir = str(self._eval_session_dir)
+        else:
+            session_dir = str(_PI_SESSION_DIR)
         command = [
             *self._client.pi_command,
             "--mode",
             "rpc",
             "--session-dir",
-            _PI_SESSION_DIR,
+            session_dir,
             "--approve",
         ]
         if self._defaults.model_provider:
@@ -470,6 +482,18 @@ class PiAgent:
         if stderr_task is not None:
             stderr_task.cancel()
             await asyncio.gather(stderr_task, return_exceptions=True)
+        if self._eval_session_dir is not None:
+            cleanup_isolated_eval_dir(self._eval_session_dir)
+            self._eval_session_dir = None
+
+    async def cleanup_eval_session(self) -> None:
+        """TEAM-455 P1: 评估结束后关闭 evaluator Pi 进程并清空临时 session 目录。"""
+        saved_dir = self._eval_session_dir
+        self._eval_session_dir = None
+        await self.close()
+        self._eval_session_dir = saved_dir
+        if self._eval_session_dir is not None:
+            purge_dir_contents(self._eval_session_dir)
 
 
 class PiClient:

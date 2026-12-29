@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 from dataclasses import dataclass, field
@@ -20,6 +21,12 @@ from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 
 from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
+from src.eval_isolation import (
+    allocate_isolated_eval_dir,
+    cleanup_isolated_eval_dir,
+    is_evaluator_agent,
+    purge_dir_contents,
+)
 from src.workspace import BaseWorkspaceManager, copy_path
 
 logger = logging.getLogger("harness_automation")
@@ -265,13 +272,14 @@ class CodexAgent:
                 continue
             copy_path(source, session_cwd / source.name)
 
-        sdk = self._client.sdk
+        is_eval = is_evaluator_agent(self.agent_name, self.session_name)
+        sdk = await self._client.ensure_eval_sdk() if is_eval else self._client.sdk
         thread = await sdk.thread_start(
             approval_mode=ApprovalMode.deny_all,
             cwd=str(session_cwd),
             developer_instructions=self._defaults.system_prompt,
-            # 设为 False 即可恢复 Codex 原生 session 落盘
-            ephemeral=False,
+            # TEAM-455 P1: Evaluator 强制 ephemeral=True 且走独立 CODEX_HOME; 主 agent 维持原行为
+            ephemeral=True if is_eval else False,
             model=self._defaults.model,
             model_provider=self._defaults.model_provider,
             sandbox=Sandbox.workspace_write,
@@ -287,6 +295,14 @@ class CodexAgent:
             self._defaults.model,
         )
         return thread
+
+    async def cleanup_eval_session(self) -> None:
+        """TEAM-455 P1: 评估结束后释放 evaluator thread 并清理隔离 CODEX_HOME 中的会话文件。"""
+        self._thread = None
+        if is_evaluator_agent(self.agent_name, self.session_name):
+            eval_home = getattr(self._client, "_eval_codex_home", None)
+            if eval_home is not None:
+                purge_dir_contents(eval_home / "sessions")
 
     async def _interrupt_turn(self, turn) -> None:
         """通知 app-server 停止当前 turn；中断失败只记录，不覆盖原始结果。"""
@@ -377,6 +393,8 @@ class CodexClient:
     def __init__(self, codex_home: Path):
         self.codex_home = codex_home
         self._sdk: Optional[AsyncCodex] = None
+        self._eval_sdk: Optional[AsyncCodex] = None
+        self._eval_codex_home: Optional[Path] = None
         self._agents: Dict[tuple[str, str], CodexAgent] = {}
         self._agent_defaults: Dict[str, _AgentDefaults] = {}
         self.workspace_manager: Optional[CodexWorkspaceManager] = None
@@ -386,6 +404,40 @@ class CodexClient:
         if self._sdk is None:
             raise CodexHarnessError("CodexClient 尚未启动")
         return self._sdk
+
+    async def ensure_eval_sdk(self) -> AsyncCodex:
+        """TEAM-455 P1: 为 Evaluator 懒启动独立 CODEX_HOME 的 AsyncCodex,避免写入 ~/.codex/sessions/。"""
+        if self._eval_sdk is not None:
+            return self._eval_sdk
+        eval_home = allocate_isolated_eval_dir("eval_codex_")
+        for cfg_name in ("config.toml", "auth.json"):
+            src = self.codex_home / cfg_name
+            if src.is_file():
+                try:
+                    dst = eval_home / cfg_name
+                    shutil.copy2(src, dst)
+                    os.chmod(dst, 0o600)
+                except OSError as exc:
+                    logger.debug("复制 evaluator codex %s 失败(忽略): %s", cfg_name, exc)
+        config = CodexConfig(
+            env={"CODEX_HOME": str(eval_home.resolve())},
+            client_name="openclaw_task_harness_evaluator",
+            client_title="OpenClaw Task Harness Evaluator",
+        )
+        sdk = AsyncCodex(config=config)
+        try:
+            await sdk.__aenter__()
+        except Exception:
+            try:
+                await sdk.close()
+            except Exception:
+                pass
+            cleanup_isolated_eval_dir(eval_home)
+            raise
+        self._eval_codex_home = eval_home
+        self._eval_sdk = sdk
+        logger.info("Codex Evaluator SDK 已隔离启动: CODEX_HOME=%s", eval_home)
+        return sdk
 
     async def __aenter__(self) -> "CodexClient":
         config = CodexConfig(
@@ -412,6 +464,14 @@ class CodexClient:
 
     async def close(self) -> None:
         self._agents.clear()
+        eval_sdk, self._eval_sdk = self._eval_sdk, None
+        if eval_sdk is not None:
+            try:
+                await eval_sdk.close()
+            except Exception as exc:
+                logger.warning("Codex Evaluator SDK close 异常(忽略): %s", exc)
+        eval_home, self._eval_codex_home = self._eval_codex_home, None
+        cleanup_isolated_eval_dir(eval_home)
         sdk = self._sdk
         self._sdk = None
         if sdk is not None:

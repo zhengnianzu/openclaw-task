@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,6 +22,12 @@ from deepseek_harness import DeepSeekHarness, RunResult
 from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.dsh_stream_bridge import DshNonstreamBridge
+from src.eval_isolation import (
+    allocate_isolated_eval_dir,
+    cleanup_isolated_eval_dir,
+    is_evaluator_agent,
+    purge_dir_contents,
+)
 from src.workspace import BaseWorkspaceManager, copy_path
 
 logger = logging.getLogger("harness_automation")
@@ -342,6 +349,7 @@ class DshAgent:
         self.session_id = f"{agent_name}-{session_name}"
         self._defaults = defaults
         self._harness: Optional[DeepSeekHarness] = None
+        self._eval_dsh_home: Optional[Path] = None
 
     def _ensure_session_cwd(self) -> Path:
         """首次进入时从模板 workspace 派生本 session 独立 cwd。"""
@@ -369,12 +377,28 @@ class DshAgent:
             permission_mode=self._client.permission_mode,
         )
 
+        effective_dsh_home = self._client.dsh_home
+        if is_evaluator_agent(self.agent_name, self.session_name):
+            if self._eval_dsh_home is None:
+                iso_home = allocate_isolated_eval_dir("eval_dsh_")
+                for cfg_name in ("settings.yaml", ".credentials.yaml"):
+                    src_cfg = self._client.dsh_home / cfg_name
+                    if src_cfg.is_file():
+                        try:
+                            dst_cfg = iso_home / cfg_name
+                            shutil.copy2(src_cfg, dst_cfg)
+                            os.chmod(dst_cfg, 0o600)
+                        except OSError:
+                            pass
+                self._eval_dsh_home = iso_home
+            effective_dsh_home = self._eval_dsh_home
+
         kwargs: Dict[str, Any] = {
             "provider": self._defaults.model_provider,
             "model": self._defaults.model,
             "cwd": str(cwd),
             "runtime_cwd": str(cwd),
-            "dsh_home": str(self._client.dsh_home),
+            "dsh_home": str(effective_dsh_home),
             "profile": self._client.profile,
             "patches": tuple(str(path) for path in self._client.patches),
             "env": env,
@@ -477,8 +501,17 @@ class DshAgent:
             tool_calls=_extract_tool_calls(raw.events),
         )
 
+    async def cleanup_eval_session(self) -> None:
+        """TEAM-455 P1: 评估结束后关闭 evaluator DSH runtime 并清空隔离 dsh_home 会话。"""
+        await self._close_runtime()
+        if self._eval_dsh_home is not None:
+            purge_dir_contents(self._eval_dsh_home, keep_names=("settings.yaml", ".credentials.yaml"))
+
     async def close(self) -> None:
         await self._close_runtime()
+        if self._eval_dsh_home is not None:
+            cleanup_isolated_eval_dir(self._eval_dsh_home)
+            self._eval_dsh_home = None
 
 
 # ============================================================================

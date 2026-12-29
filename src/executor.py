@@ -17,6 +17,7 @@ from src.evaluator.evaluator import (
     Evaluator, 
     EvaluateConfig,
     create_evaluator,
+    deferred_eval_logging,
     _restore_eval_files, 
     _isolate_eval_files
 )
@@ -249,136 +250,139 @@ async def execute_queries(
         if evaluator is not None:
             _isolate_eval_files(query.evaluate)
 
-        for turn in range(1, max_turn + 1 if query_simulator else 2):
-            logger.debug("[Q%d] %s", turn, current_query)
-            agent = get_agent_fn(query.agent_name, session_name)
+        with deferred_eval_logging():
+          try:
+            for turn in range(1, max_turn + 1 if query_simulator else 2):
+                logger.debug("[Q%d] %s", turn, current_query)
+                agent = get_agent_fn(query.agent_name, session_name)
 
-            # 能力1:采集本轮工具证据基线(发送前的会话历史),供本轮结束后做增量解析
-            before_history = await _safe_chat_history(agent)
+                # 能力1:采集本轮工具证据基线(发送前的会话历史),供本轮结束后做增量解析
+                before_history = await _safe_chat_history(agent)
 
-            try:
-                result, evidence_incomplete = await execute_with_retry_fn(
-                    agent, current_query, options)
-                last_result = result
-                agent_reply = result.content
-                logger.info("[A%d] %s", turn, agent_reply)
-                if not agent_reply:
-                    logger.debug(result)
-            except Exception as e:
-                failure_reason = f"【Task_Failed】 Agent 执行失败: {e}"
-                trajectory.outcome = "failed"
-                break
-
-            if not agent_reply:
-                retry += 1
-                if retry >= 3:
-                    failure_reason = "【Task_Failed】 连续3次未收到回复"
+                try:
+                    result, evidence_incomplete = await execute_with_retry_fn(
+                        agent, current_query, options)
+                    last_result = result
+                    agent_reply = result.content
+                    logger.info("[A%d] %s", turn, agent_reply)
+                    if not agent_reply:
+                        logger.debug(result)
+                except Exception as e:
+                    failure_reason = f"【Task_Failed】 Agent 执行失败: {e}"
                     trajectory.outcome = "failed"
                     break
-                current_query = "[No reply received. Please run it again.]"
-                continue
 
-            retry = 0
+                if not agent_reply:
+                    retry += 1
+                    if retry >= 3:
+                        failure_reason = "【Task_Failed】 连续3次未收到回复"
+                        trajectory.outcome = "failed"
+                        break
+                    current_query = "[No reply received. Please run it again.]"
+                    continue
 
-            if query_simulator is None:
-                # 单轮(use_simulator=false):就是 turn=1 的一轮,同样要过评审——
-                # 否则 Q1→A1 直接结束,evaluate 块形同虚设(eval_step=1 时 1%1==0 必评)。
-                # 返回值(是否回流)无消费者:没有 simulator 可喂,评估结果只落轨迹。
-                await process_turn(
+                retry = 0
+
+                if query_simulator is None:
+                    # 单轮(use_simulator=false):就是 turn=1 的一轮,同样要过评审——
+                    # 否则 Q1→A1 直接结束,evaluate 块形同虚设(eval_step=1 时 1%1==0 必评)。
+                    # 返回值(是否回流)无消费者:没有 simulator 可喂,评估结果只落轨迹。
+                    await process_turn(
+                        client, query, turn, current_query, result, evidence_incomplete,
+                        trajectory, evaluator, agent=agent, before_history=before_history,
+                    )
+                    logger.info("任务完成(Turn %d)", turn)
+                    trajectory.outcome = "done"
+                    success = True
+                    break
+                # 后台监测: 扫描本轮增量消息，从 sessions_spawn 里提取 childSessionKey
+                # 等全部子代理都完成(completion event 收齐)后才进入下一轮真实对话。
+                #   - 全部完成 → 取父 agent 最终交付给 S,清空待完成集合,正常走本轮
+                #   - 超时/子代理进程失效 → 兜底,注入系统提示促 simulator 追问
+                bg_notice = ""
+                newly_spawned = await _collect_spawned_children(agent, before_history)
+                # pending_children 挂在 agent 上跨轮持久,覆盖"上一轮未完成的子代理超时未完成"的情况
+                pending_children: set = getattr(agent, "_bg_pending_children", None) or set()
+                pending_children.update(newly_spawned)
+
+                if pending_children:
+                    logger.info(
+                        "[后台检测] 待完成子代理 %d 个(turn=%d): %s",
+                        len(pending_children), turn, sorted(pending_children),
+                    )
+                    bg_status, bg_text = await _background_watch(
+                        agent, before_history, list(pending_children),
+                    )
+                    if bg_status == BG_NEW_CONTENT and bg_text:
+                        # 全部子代理完成,父 agent 已综合交付 → 本轮真实交付
+                        agent_reply = bg_text
+                        result = result.model_copy(update={"content": bg_text})
+                        last_result = result
+                        logger.info("[A%d·后台交付] %s", turn, agent_reply)
+                        pending_children.clear()
+                    else:
+                        # 超时兜底:未完成子代理保留在 pending,带入下一轮继续追踪
+                        wait_min = int(BG_WATCH_TIMEOUT // 60) or 1
+                        # 语言中立(英文)系统提示:这段会拼进 agent_reply 原样交给 user_simulator,
+                        # 中文元文本会诱导 simulator 改用中文作答,污染"语种跟随 Origin_query"的约束。
+                        bg_notice = (
+                            f"\n\n[System notice] Background sub-agents have not all finished "
+                            f"after about {wait_min} minute(s). Please check with the agent on "
+                            f"the actual progress of the background work."
+                        )
+                agent._bg_pending_children = pending_children  # 空集也回写,确保状态一致
+
+                evaluator_feedback = await process_turn(
                     client, query, turn, current_query, result, evidence_incomplete,
                     trajectory, evaluator, agent=agent, before_history=before_history,
                 )
-                logger.info("任务完成(Turn %d)", turn)
-                trajectory.outcome = "done"
-                success = True
-                break
-            # 后台监测: 扫描本轮增量消息，从 sessions_spawn 里提取 childSessionKey
-            # 等全部子代理都完成(completion event 收齐)后才进入下一轮真实对话。
-            #   - 全部完成 → 取父 agent 最终交付给 S,清空待完成集合,正常走本轮
-            #   - 超时/子代理进程失效 → 兜底,注入系统提示促 simulator 追问
-            bg_notice = ""
-            newly_spawned = await _collect_spawned_children(agent, before_history)
-            # pending_children 挂在 agent 上跨轮持久,覆盖"上一轮未完成的子代理超时未完成"的情况
-            pending_children: set = getattr(agent, "_bg_pending_children", None) or set()
-            pending_children.update(newly_spawned)
 
-            if pending_children:
-                logger.info(
-                    "[后台检测] 待完成子代理 %d 个(turn=%d): %s",
-                    len(pending_children), turn, sorted(pending_children),
+                # 模拟器遇到 API 故障时异步等待恢复，随后只重试生成用户回复，不重跑本轮主 Agent。
+                # 未配置 multi_turn 时，模拟器会忽略 remaining_turns，因此两种情况共用同一入口。
+                user_reply = await query_simulator.achat(
+                    agent_reply + bg_notice, evaluator_feedback=evaluator_feedback,
+                    multi_turn=multi_turn, remaining_turns=max_turn - turn,
                 )
-                bg_status, bg_text = await _background_watch(
-                    agent, before_history, list(pending_children),
-                )
-                if bg_status == BG_NEW_CONTENT and bg_text:
-                    # 全部子代理完成,父 agent 已综合交付 → 本轮真实交付
-                    agent_reply = bg_text
-                    result = result.model_copy(update={"content": bg_text})
-                    last_result = result
-                    logger.info("[A%d·后台交付] %s", turn, agent_reply)
-                    pending_children.clear()
-                else:
-                    # 超时兜底:未完成子代理保留在 pending,带入下一轮继续追踪
-                    wait_min = int(BG_WATCH_TIMEOUT // 60) or 1
-                    # 语言中立(英文)系统提示:这段会拼进 agent_reply 原样交给 user_simulator,
-                    # 中文元文本会诱导 simulator 改用中文作答,污染"语种跟随 Origin_query"的约束。
-                    bg_notice = (
-                        f"\n\n[System notice] Background sub-agents have not all finished "
-                        f"after about {wait_min} minute(s). Please check with the agent on "
-                        f"the actual progress of the background work."
-                    )
-            agent._bg_pending_children = pending_children  # 空集也回写,确保状态一致
+                logger.debug("[S%d] %s", turn, user_reply)
 
-            evaluator_feedback = await process_turn(
-                client, query, turn, current_query, result, evidence_incomplete,
-                trajectory, evaluator, agent=agent, before_history=before_history,
-            )
+                # 空 user_reply 绝不能原样作为下一轮 current_query 下发给网关
+                # (网关拒空消息 → message or attachment required → 误判连接异常空转)。
+                # simulator 层已保证重试仍空时返回【Task_Failed】,此处为纵深防御:
+                # 任何来源的空回复都判失败(simulator 未正常产出=故障),不下发、保留轨迹落盘。
+                if not (user_reply or "").strip():
+                    failure_reason = "【Task_Failed】 simulator 回复为空"
+                    trajectory.outcome = "failed"
+                    break
 
-            # 模拟器遇到 API 故障时异步等待恢复，随后只重试生成用户回复，不重跑本轮主 Agent。
-            # 未配置 multi_turn 时，模拟器会忽略 remaining_turns，因此两种情况共用同一入口。
-            user_reply = await query_simulator.achat(
-                agent_reply + bg_notice, evaluator_feedback=evaluator_feedback,
-                multi_turn=multi_turn, remaining_turns=max_turn - turn,
-            )
-            logger.debug("[S%d] %s", turn, user_reply)
-
-            # 空 user_reply 绝不能原样作为下一轮 current_query 下发给网关
-            # (网关拒空消息 → message or attachment required → 误判连接异常空转)。
-            # simulator 层已保证重试仍空时返回【Task_Failed】,此处为纵深防御:
-            # 任何来源的空回复都判失败(simulator 未正常产出=故障),不下发、保留轨迹落盘。
-            if not (user_reply or "").strip():
-                failure_reason = "【Task_Failed】 simulator 回复为空"
-                trajectory.outcome = "failed"
-                break
-
-            # 兼容被日志换行折断的写法：【Task\n_Done】
-            if "【Task_Done】" in user_reply or "【Task\n_Done】" in user_reply or "【Task_\nDone】" in user_reply:
-                logger.info("任务完成(Turn %d)", turn)
-                trajectory.outcome = "done"
-                success = True
-                break
-            elif "【Task_Failed】" in user_reply or "【Task\n_Failed】" in user_reply or "【Task_\nFailed】" in user_reply:
-                failure_reason = "【Task_Failed】"
-                trajectory.outcome = "failed"
-                break
-
-            current_query = user_reply
-        else:
-            if query_simulator is not None:
-                if max_turn > 1:
-                    trajectory.outcome = "max_turn"
-                    failure_reason = f"达到最大轮次 {max_turn},任务未完成"
-                elif max_turn == 1 and (getattr(last_result, "content", "") or "").strip():
-                    logger.info("单轮配置(user_max_turn=%d),本轮交付即最终结果", max_turn)
+                # 兼容被日志换行折断的写法：【Task\n_Done】
+                if "【Task_Done】" in user_reply or "【Task\n_Done】" in user_reply or "【Task_\nDone】" in user_reply:
+                    logger.info("任务完成(Turn %d)", turn)
                     trajectory.outcome = "done"
                     success = True
-            else:
-                failure_reason = "【Task_Failed】 单轮未收到有效回复"
-                trajectory.outcome = "failed"
+                    break
+                elif "【Task_Failed】" in user_reply or "【Task\n_Failed】" in user_reply or "【Task_\nFailed】" in user_reply:
+                    failure_reason = "【Task_Failed】"
+                    trajectory.outcome = "failed"
+                    break
 
-        # 文件隔离收尾:任务结束后把 oracle/rubrics 原始字节写回(best-effort,纯调试便利)。
-        if evaluator is not None:
-            _restore_eval_files(query.evaluate)
+                current_query = user_reply
+            else:
+                if query_simulator is not None:
+                    if max_turn > 1:
+                        trajectory.outcome = "max_turn"
+                        failure_reason = f"达到最大轮次 {max_turn},任务未完成"
+                    elif max_turn == 1 and (getattr(last_result, "content", "") or "").strip():
+                        logger.info("单轮配置(user_max_turn=%d),本轮交付即最终结果", max_turn)
+                        trajectory.outcome = "done"
+                        success = True
+                else:
+                    failure_reason = "【Task_Failed】 单轮未收到有效回复"
+                    trajectory.outcome = "failed"
+
+          finally:
+            # 文件隔离收尾:任务结束后把 oracle/rubrics 原始字节写回(best-effort,纯调试便利)。
+            if evaluator is not None:
+                _restore_eval_files(query.evaluate)
 
         results[f"result_{query.agent_name}"] = last_result
 

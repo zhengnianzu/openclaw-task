@@ -14,12 +14,15 @@
 
 from __future__ import annotations
 
+import atexit
+from contextlib import contextmanager
 import json
 import logging
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional, Type, TypeVar
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Type, TypeVar
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
@@ -60,11 +63,54 @@ def _parse_json_as(text: str, model: Type[_T]) -> _T:
 eval_logger = logging.getLogger("evaluator_use")
 eval_logger.setLevel(logging.INFO)
 log_dir = Path(__file__).parent.parent.parent / "logs"
-log_dir.mkdir(exist_ok=True)
-_eval_handler = logging.FileHandler(log_dir / "evaluator_use.log", encoding="utf-8")
+_eval_handler = logging.FileHandler(log_dir / "evaluator_use.log", encoding="utf-8", delay=True)
 _eval_handler.setFormatter(logging.Formatter("%(message)s"))
 eval_logger.addHandler(_eval_handler)
 eval_logger.propagate = False
+
+# TEAM-455 P1: 运行期内存缓冲 evaluator_use.log,避免 main agent 在任务执行期间读取
+# logs/evaluator_use.log 获取逐条 rubric_checks;任务结束后统一落盘供归档与复核。
+_EVAL_LOG_LOCK = threading.Lock()
+_DEFER_EVAL_LOGS_DEPTH = 0
+_PENDING_EVAL_LOG_LINES: List[str] = []
+
+
+def flush_evaluator_logs() -> int:
+    """将运行期缓冲的 evaluator_use.log 记录统一刷盘,返回落盘条数。"""
+    with _EVAL_LOG_LOCK:
+        if not _PENDING_EVAL_LOG_LINES:
+            return 0
+        lines = list(_PENDING_EVAL_LOG_LINES)
+        _PENDING_EVAL_LOG_LINES.clear()
+    log_dir.mkdir(exist_ok=True)
+    for line in lines:
+        eval_logger.info(line)
+    for handler in eval_logger.handlers:
+        try:
+            handler.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    return len(lines)
+
+
+@contextmanager
+def deferred_eval_logging() -> Iterator[None]:
+    """上下文管理器:进入后将 evaluator_use.log 缓冲在内存,退出时统一刷盘。"""
+    global _DEFER_EVAL_LOGS_DEPTH
+    with _EVAL_LOG_LOCK:
+        _DEFER_EVAL_LOGS_DEPTH += 1
+    try:
+        yield
+    finally:
+        should_flush = False
+        with _EVAL_LOG_LOCK:
+            _DEFER_EVAL_LOGS_DEPTH = max(0, _DEFER_EVAL_LOGS_DEPTH - 1)
+            should_flush = _DEFER_EVAL_LOGS_DEPTH == 0
+        if should_flush:
+            flush_evaluator_logs()
+
+
+atexit.register(flush_evaluator_logs)
 
 
 # ============================================================================
@@ -457,75 +503,81 @@ class Evaluator:
         else:
             eval_agent = self.client.get_agent(self.config.agent_name, self.session_name)
 
-        # D1:评估前 reset 会话,确保自身上一轮判词不被回放(防锚定)
-        await self._reset_session(eval_agent)
-
-        # 投递(b):把磁盘真相文件推进 evaluator 自己的工作区,供其用工具就地核验
-        await self._push_review_files(current_turn)
-
-        # 投递(a):origin_query + rubrics + 最近 window 轮 + 产物指针(不投全量历史/不投自身旧判词)
-        prompt = self._build_prompt(trajectory, rubric, window)
-        prompt_chars = len(prompt)  # token 代理量,供 eval_step 实验对比开销
-
-        # 追加 schema 后缀后再请求评估，解析失败仍按原逻辑跳过本轮。
-        # 强约束严格合法 JSON:漏逗号是最常见的解析失败源(bug: score 识别失败),
-        # 在此把格式纪律顶到模型响应前的最后一屏,尽量在 evaluator 内一次产出合法 JSON;
-        # 仅辅以 _parse_json_as 的无损平凡修复(去围栏/尾逗号),不引入猜补式修复或兜底回流。
-        schema_suffix = (
-            f"\n\n只输出**严格合法**的 JSON,匹配以下 schema:\n"
-            f"```json\n{json.dumps(_model_facing_schema(), indent=2)}\n```\n"
-            "格式铁律(务必逐条自检后再输出):\n"
-            "1. 只输出一个 JSON 对象,包裹在单个 ```json 代码块内;代码块外不得有任何解释、前后缀或多余文字。\n"
-            "2. **每个键值对、数组元素之间都必须有逗号**——这是最易出错处,输出前逐一核对,漏逗号会导致整份评估作废。\n"
-            "3. 不得有尾随逗号(最后一个元素/字段后不加逗号),不得写 JSON 注释,不得残留占位符。\n"
-            "4. 所有字符串用双引号;字符串内的双引号、换行等须正确转义。\n"
-            "5. 花括号 `{}` 与方括号 `[]` 必须成对闭合、层级正确。\n"
-            "输出前请在心里把 JSON 完整解析一遍,确认无语法错误再给出。"
-        )
         try:
-            # 只在 API 恢复后重发评估请求，其他错误仍直接跳过本轮评估。
-            harness, _ = api_wait_context.get()
-            if harness and api_wait_enabled():
-                resp = await execute_with_api_recovery(harness, eval_agent, prompt + schema_suffix, None)
+            # D1:评估前 reset 会话,确保自身上一轮判词不被回放(防锚定)
+            await self._reset_session(eval_agent)
+
+            # 投递(b):把磁盘真相文件推进 evaluator 自己的工作区,供其用工具就地核验
+            await self._push_review_files(current_turn)
+
+            # 投递(a):origin_query + rubrics + 最近 window 轮 + 产物指针(不投全量历史/不投自身旧判词)
+            prompt = self._build_prompt(trajectory, rubric, window)
+            prompt_chars = len(prompt)  # token 代理量,供 eval_step 实验对比开销
+
+            # 追加 schema 后缀后再请求评估，解析失败仍按原逻辑跳过本轮。
+            # 强约束严格合法 JSON:漏逗号是最常见的解析失败源(bug: score 识别失败),
+            # 在此把格式纪律顶到模型响应前的最后一屏,尽量在 evaluator 内一次产出合法 JSON;
+            # 仅辅以 _parse_json_as 的无损平凡修复(去围栏/尾逗号),不引入猜补式修复或兜底回流。
+            schema_suffix = (
+                f"\n\n只输出**严格合法**的 JSON,匹配以下 schema:\n"
+                f"```json\n{json.dumps(_model_facing_schema(), indent=2)}\n```\n"
+                "格式铁律(务必逐条自检后再输出):\n"
+                "1. 只输出一个 JSON 对象,包裹在单个 ```json 代码块内;代码块外不得有任何解释、前后缀或多余文字。\n"
+                "2. **每个键值对、数组元素之间都必须有逗号**——这是最易出错处,输出前逐一核对,漏逗号会导致整份评估作废。\n"
+                "3. 不得有尾随逗号(最后一个元素/字段后不加逗号),不得写 JSON 注释,不得残留占位符。\n"
+                "4. 所有字符串用双引号;字符串内的双引号、换行等须正确转义。\n"
+                "5. 花括号 `{}` 与方括号 `[]` 必须成对闭合、层级正确。\n"
+                "输出前请在心里把 JSON 完整解析一遍,确认无语法错误再给出。"
+            )
+            try:
+                # 只在 API 恢复后重发评估请求，其他错误仍直接跳过本轮评估。
+                harness, _ = api_wait_context.get()
+                if harness and api_wait_enabled():
+                    resp = await execute_with_api_recovery(harness, eval_agent, prompt + schema_suffix, None)
+                else:
+                    resp = await eval_agent.execute(prompt + schema_suffix)
+                if not resp.success:
+                    raise RuntimeError(f"evaluator agent 执行失败: {resp.error_message or resp.stop_reason}")
+                result = _parse_json_as(resp.content, EvaluationResult)
+            except Exception as e:  # noqa: BLE001
+                # 执行或解析失败:安全降级为 None(不阻断任务)。格式健壮性靠 schema_suffix/
+                # DEFAULT_EVAL_PROMPT 的强约束 + _parse_json_as 的无损平凡修复(去围栏/尾逗号)从源头保证。
+                logger.warning("evaluator 第 %d 轮评估失败: %s", current_turn.turn, e)
+                self._log(trajectory, current_turn, None, error=str(e), window=window, prompt_chars=prompt_chars)
+                return None
+
+            # 确定性归一:无冻结 rubric、或本轮执行中(未交付)时,不评分——强制清空 rubric_checks
+            # 且 completion=None(未评估,区别于"评估后判 0")。兜住模型自拟准则/未交付仍评分的幻觉。
+            # 仅归一、不判负/不重试,且置于落盘之前以保证评估日志干净。
+            if not rubric or not result.task_declared_complete:
+                result.rubric_checks = []
+                result.completion = None
             else:
-                resp = await eval_agent.execute(prompt + schema_suffix)
-            if not resp.success:
-                raise RuntimeError(f"evaluator agent 执行失败: {resp.error_message or resp.stop_reason}")
-            result = _parse_json_as(resp.content, EvaluationResult)
-        except Exception as e:  # noqa: BLE001
-            # 执行或解析失败:安全降级为 None(不阻断任务)。格式健壮性靠 schema_suffix/
-            # DEFAULT_EVAL_PROMPT 的强约束 + _parse_json_as 的无损平凡修复(去围栏/尾逗号)从源头保证。
-            logger.warning("evaluator 第 %d 轮评估失败: %s", current_turn.turn, e)
-            self._log(trajectory, current_turn, None, error=str(e), window=window, prompt_chars=prompt_chars)
-            return None
+                # 二值化聚合:从逐条 0/1 判定算出 completion(覆盖模型自报值)。
+                # checks 按 rubric_id 关联;模型漏填 id 时按顺序回填,缺失项由 Scorer 视为 0。
+                checks = self._collect_checks(result.rubric_checks, rubric)
+                scored = self.scorer.score(checks)
+                result.completion = scored["completion"]
+                result.bucket_scores = scored["bucket_scores"]
+                result.gate_status = scored["gate_status"]
 
-        # 确定性归一:无冻结 rubric、或本轮执行中(未交付)时,不评分——强制清空 rubric_checks
-        # 且 completion=None(未评估,区别于"评估后判 0")。兜住模型自拟准则/未交付仍评分的幻觉。
-        # 仅归一、不判负/不重试,且置于落盘之前以保证评估日志干净。
-        if not rubric or not result.task_declared_complete:
-            result.rubric_checks = []
-            result.completion = None
-        else:
-            # 二值化聚合:从逐条 0/1 判定算出 completion(覆盖模型自报值)。
-            # checks 按 rubric_id 关联;模型漏填 id 时按顺序回填,缺失项由 Scorer 视为 0。
-            checks = self._collect_checks(result.rubric_checks, rubric)
-            scored = self.scorer.score(checks)
-            result.completion = scored["completion"]
-            result.bucket_scores = scored["bucket_scores"]
-            result.gate_status = scored["gate_status"]
+            self._log(trajectory, current_turn, result, window=window, prompt_chars=prompt_chars)
 
-        self._log(trajectory, current_turn, result, window=window, prompt_chars=prompt_chars)
+            # TEAM-455 P1: 主日志脱敏 rubric_checks 原文,保留 completion 等字段兼容 task_status.py。
+            safe_dump = result.model_dump()
+            safe_dump["rubric_checks_count"] = len(result.rubric_checks)
+            safe_dump["rubric_checks"] = []
+            logger.debug(
+                "[Evaluator] turn=%d agent=%s 输出:\n%s\n反馈渲染:\n%s",
+                current_turn.turn,
+                trajectory.agent_name,
+                json.dumps(safe_dump, ensure_ascii=False, indent=2),
+                self.format_feedback(result),
+            )
 
-        # Debug:打印 evaluator 本轮结构化输出,便于在线观测评估质量
-        logger.debug(
-            "[Evaluator] turn=%d agent=%s 输出:\n%s\n反馈渲染:\n%s",
-            current_turn.turn,
-            trajectory.agent_name,
-            json.dumps(result.model_dump(), ensure_ascii=False, indent=2),
-            self.format_feedback(result),
-        )
-
-        return result
+            return result
+        finally:
+            await self._cleanup_eval_session(eval_agent)
 
     @staticmethod
     def _collect_checks(checks_out: list[RubricCheck], rubric: list[Rubric]) -> Dict[str, int]:
@@ -574,6 +626,29 @@ class Evaluator:
             await gateway.sessions_reset(eval_agent.session_key)
         except Exception as e:  # noqa: BLE001
             logger.debug("evaluator 会话 reset 失败(降级继续): %s", e)
+
+    async def _cleanup_eval_session(self, eval_agent: Any) -> None:
+        """TEAM-455 P1: 评估结束后清理 evaluator 落盘会话,防止 main agent 在后续轮次扫描读取。"""
+        cleanup_fn = getattr(eval_agent, "cleanup_eval_session", None)
+        if callable(cleanup_fn):
+            try:
+                res = cleanup_fn()
+                if hasattr(res, "__await__"):
+                    await res
+            except Exception as e:  # noqa: BLE001
+                logger.debug("evaluator 会话清理失败(忽略): %s", e)
+            return
+        gateway = getattr(self.client, "gateway", None)
+        if gateway is not None:
+            await self._reset_session(eval_agent)
+            if self.config.isolate_eval_files:
+                sessions_dir = Path("~/.openclaw").expanduser() / "agents" / self.config.agent_name / "sessions"
+                if sessions_dir.is_dir():
+                    for item in sessions_dir.glob("*.jsonl"):
+                        try:
+                            item.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
     async def _push_review_files(self, turn: TurnRecord) -> None:
         gateway = getattr(self.client, "gateway", None)
@@ -681,7 +756,13 @@ class Evaluator:
             record["evaluation"] = result.model_dump()
         if error is not None:
             record["error"] = error
-        eval_logger.info(json.dumps(record, ensure_ascii=False))
+        line = json.dumps(record, ensure_ascii=False)
+        with _EVAL_LOG_LOCK:
+            if _DEFER_EVAL_LOGS_DEPTH > 0:
+                _PENDING_EVAL_LOG_LINES.append(line)
+                return
+        log_dir.mkdir(exist_ok=True)
+        eval_logger.info(line)
 
 
 def _isolate_eval_files(evaluate: Optional[EvaluateConfig]) -> None:

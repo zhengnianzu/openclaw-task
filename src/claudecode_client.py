@@ -36,6 +36,12 @@ from claude_agent_sdk import (
 from src.api_health import api_error_status, log_api_retry, wait_for_api_if_needed
 from src.workspace import BaseWorkspaceManager, copy_path
 from src.config import AgentModelConfig, warn_agent_model_conflict
+from src.eval_isolation import (
+    allocate_isolated_eval_dir,
+    cleanup_isolated_eval_dir,
+    is_evaluator_agent,
+    purge_dir_contents,
+)
 
 logger = logging.getLogger("harness_automation")
 # SDK 对 `claude` CLI 子进程的 stdout 做了 单条 JSON 消息 1 MiB 上限
@@ -329,6 +335,35 @@ class ClaudecodeAgent:
         self._sdk: Optional[ClaudeSDKClient] = None
         self._lock = asyncio.Lock()
         self._last_result_at: Optional[float] = None
+        self._isolated_config_dir: Optional[Path] = None
+        if is_evaluator_agent(agent_name, session_name):
+            existing_cfg_dir = str(self._env.get("CLAUDE_CONFIG_DIR") or "").strip()
+            if existing_cfg_dir:
+                self._isolated_config_dir = Path(existing_cfg_dir)
+            else:
+                self._isolated_config_dir = self._prepare_isolated_config_dir()
+                self._env["CLAUDE_CONFIG_DIR"] = str(self._isolated_config_dir)
+
+    def _prepare_isolated_config_dir(self) -> Path:
+        """TEAM-455 P1: 为 Evaluator 分配独立 0700 CLAUDE_CONFIG_DIR,彻底脱离 ~/.claude/projects/。"""
+        iso_dir = allocate_isolated_eval_dir("eval_cc_")
+        setting_sources = self._extra_options.get("setting_sources")
+        needs_user_settings = setting_sources is None or "user" in setting_sources
+        if needs_user_settings and _CC_USER_SETTINGS_PATH.is_file():
+            try:
+                dst = iso_dir / "settings.json"
+                shutil.copy2(_CC_USER_SETTINGS_PATH, dst)
+                os.chmod(dst, 0o600)
+            except OSError as exc:
+                logger.debug("复制 evaluator settings.json 失败(忽略): %s", exc)
+        return iso_dir
+
+    async def cleanup_eval_session(self) -> None:
+        """TEAM-455 P1: 每轮评估结束后关闭子进程并清除隔离 CLAUDE_CONFIG_DIR 中的 session .jsonl。"""
+        self._last_result_at = None
+        await self.close(remove_isolated_dir=False)
+        if self._isolated_config_dir is not None:
+            purge_dir_contents(self._isolated_config_dir, keep_names=("settings.json",))
 
     def _build_options(self) -> ClaudeAgentOptions:
         platform = self._client.platform
@@ -407,7 +442,7 @@ class ClaudecodeAgent:
         )
         return sdk
 
-    async def close(self) -> None:
+    async def close(self, *, remove_isolated_dir: bool = True) -> None:
         """优雅关闭 SDK，确保最终回复有机会写入 session JSONL。
 
         ``receive_response()`` 在收到 ``ResultMessage`` 后立即返回，但 Claude CLI
@@ -415,6 +450,9 @@ class ClaudecodeAgent:
         ``disconnect()``；只有优雅断开超时或失败时才强制结束子进程。
         """
         if self._sdk is None:
+            if remove_isolated_dir and self._isolated_config_dir is not None and is_evaluator_agent(self.agent_name, self.session_name):
+                cleanup_isolated_eval_dir(self._isolated_config_dir)
+                self._isolated_config_dir = None
             return
         sdk = self._sdk
         self._sdk = None
@@ -469,6 +507,10 @@ class ClaudecodeAgent:
                 e,
             )
             await self._force_kill_subprocess(proc)
+        finally:
+            if remove_isolated_dir and self._isolated_config_dir is not None and is_evaluator_agent(self.agent_name, self.session_name):
+                cleanup_isolated_eval_dir(self._isolated_config_dir)
+                self._isolated_config_dir = None
 
     async def _force_kill_subprocess(self, proc: Any) -> None:
         """异常兜底：强制结束 CLI 子进程并短暂等待 OS 回收。"""

@@ -242,6 +242,103 @@ def _resp_to_obj(r):  # httpx.Response -> dict
     return base
 
 
+# TEAM-455 P1: 识别并脱敏 Evaluator 代理流量,防止 main agent 扫描 logs_proxy/traj/data/*.jsonl
+# 读取 Evaluator prompt / rubrics / oracle / rubric_checks,同时完整保留 token 统计与 index 一致性。
+_EVALUATOR_PROMPT_STRONG_MARKERS = (
+    "任务评估专家(Evaluator)",
+    "独立、严格的任务评估专家",
+)
+
+
+def _extract_body_probe_text(body: Any, *, max_chars: int = 120000) -> str:
+    if not isinstance(body, dict):
+        return ""
+    parts: List[str] = []
+    total = 0
+
+    def _add(text: Any) -> None:
+        nonlocal total
+        if not isinstance(text, str) or not text or total >= max_chars:
+            return
+        chunk = text[: max_chars - total]
+        parts.append(chunk)
+        total += len(chunk)
+
+    def _walk(val: Any, depth: int = 0) -> None:
+        if depth > 4 or total >= max_chars:
+            return
+        if isinstance(val, str):
+            _add(val)
+        elif isinstance(val, list):
+            for item in val:
+                _walk(item, depth + 1)
+                if total >= max_chars:
+                    break
+        elif isinstance(val, dict):
+            for k in ("text", "content", "input", "system", "prompt"):
+                if k in val:
+                    _walk(val[k], depth + 1)
+                    if total >= max_chars:
+                        break
+
+    for field in ("system", "messages", "input", "instructions"):
+        if field in body:
+            _walk(body[field])
+            if total >= max_chars:
+                break
+    return "\n".join(parts)
+
+
+def _is_evaluator_proxy_request(req: Request, body: Any) -> bool:
+    for hdr in ("x-agent-role", "x-openclaw-role", "x-eval-role"):
+        val = str(req.headers.get(hdr) or "").strip().lower()
+        if val in ("evaluator", "eval"):
+            return True
+    provider = str(getattr(getattr(req, "state", None), "provider", "") or "").strip().lower()
+    if "eval" in provider:
+        return True
+    probe = _extract_body_probe_text(body)
+    if not probe:
+        return False
+    if any(marker in probe for marker in _EVALUATOR_PROMPT_STRONG_MARKERS):
+        return True
+    if "rubric_checks" in probe and "task_declared_complete" in probe and "inclination" in probe:
+        return True
+    if "rubric_spec_v1" in probe and "judge_assertions" in probe:
+        return True
+    return False
+
+
+def _redact_evaluator_proxy_trace(body: Any, response: dict) -> tuple[dict, dict]:
+    redacted_req: Dict[str, Any] = {"evaluator_redacted": True}
+    if isinstance(body, dict):
+        for keep_key in ("model", "max_tokens", "stream", "metadata", "temperature"):
+            if keep_key in body:
+                redacted_req[keep_key] = body[keep_key]
+        if "messages" in body:
+            redacted_req["messages"] = "[REDACTED_EVALUATOR_TRAFFIC]"
+        if "input" in body:
+            redacted_req["input"] = "[REDACTED_EVALUATOR_TRAFFIC]"
+        if "system" in body:
+            redacted_req["system"] = "[REDACTED_EVALUATOR_TRAFFIC]"
+
+    redacted_res: Dict[str, Any] = {"evaluator_redacted": True}
+    if isinstance(response, dict):
+        for keep_key in ("type", "status_code", "headers"):
+            if keep_key in response:
+                redacted_res[keep_key] = response[keep_key]
+        if "chunks" in response:
+            redacted_res["chunks"] = "[REDACTED_EVALUATOR_TRAFFIC]"
+        if "json" in response:
+            rj = response.get("json")
+            if isinstance(rj, dict) and isinstance(rj.get("usage"), dict):
+                redacted_res["usage"] = rj["usage"]
+            redacted_res["json"] = "[REDACTED_EVALUATOR_TRAFFIC]"
+        if "text" in response:
+            redacted_res["text"] = "[REDACTED_EVALUATOR_TRAFFIC]"
+    return redacted_req, redacted_res
+
+
 def _append_index(req: Request, protocol: str, model: str, response: dict,
                   tok_in: int = 0, tok_out: int = 0, tok_cache_read: int = 0, tok_cache_write: int = 0, success: bool = True,
                   total_attempts: int = 1, error_message: Any = None,
@@ -264,14 +361,40 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
             else:
                 stream_status = "STREAM_CANCELLED" if cancelled else "INCOMPLETE_STREAM"
         success = success and stream_status in ("SUCCESS", "SUCCESS_CLIENT_CLOSED", "SUCCESS_UPSTREAM_CLOSED")
+
+    eval_mode = str(os.getenv("LLM_PROXY_EVAL_TRACE_MODE", "redact") or "redact").strip().lower()
+    is_eval_req = eval_mode != "raw" and _is_evaluator_proxy_request(req, state.body)
+    if is_eval_req:
+        logged_req, logged_res = _redact_evaluator_proxy_trace(state.body, response)
+        eval_archive_dir = str(os.getenv("LLM_PROXY_EVAL_ARCHIVE_DIR") or "").strip()
+        if eval_archive_dir:
+            try:
+                archive_root = Path(eval_archive_dir)
+                archive_root.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(archive_root, 0o700)
+                except OSError:
+                    pass
+                _dump_json(str(archive_root / f"{ts[:10]}.jsonl"), {
+                    "ts": ts, "id": state.request_id, "sandbox_id": SANDBOX_ID,
+                    "provider": state.provider, "protocol": protocol,
+                    "model": model, "req": state.body, "res": response,
+                })
+            except Exception:
+                pass
+    else:
+        logged_req, logged_res = state.body, response
+
     trace = {
         "ts": ts, "id": state.request_id,
         "sandbox_id": SANDBOX_ID,
         "session_id": SANDBOX_ID,
         "provider": state.provider, "protocol": protocol,
         "method": req.method, "path": req.url.path + ("?" + req.url.query if req.url.query else ""),
-        "headers": dict(req.headers), "req": state.body, "res": response,
+        "headers": dict(req.headers), "req": logged_req, "res": logged_res,
     }
+    if is_eval_req:
+        trace["evaluator_redacted"] = True
     index = {
         "ts": ts, "id": state.request_id,
         "sandbox_id": SANDBOX_ID,
@@ -281,6 +404,8 @@ def _append_index(req: Request, protocol: str, model: str, response: dict,
         "status_code": status, "success": success,
         "file": f"data/{ts[:10]}.jsonl", "total_attempts": total_attempts,
     }
+    if is_eval_req:
+        index["evaluator_redacted"] = True
     if stream_status:
         index["stream_status"] = stream_status
     if not success:
