@@ -129,8 +129,18 @@ async def wait_for_api(config: ModelConnection, *, endpoint: str | None = None, 
                 log_interval = min(log_interval + LOG_STEP_SECONDS, MAX_LOG_INTERVAL_SECONDS)
 
 
+def raise_for_rejection_error(error):
+    """本地规则错误无法通过探测模型恢复，直接终止本轮，避免客户端重复执行。"""
+    detail = str(getattr(error, "error_message", None) or getattr(error, "content", None) or error)
+    if "rejection_sampling_error" in detail or "拒采脚本执行失败" in detail:
+        if isinstance(error, Exception):
+            raise error
+        raise RuntimeError(detail)
+
+
 async def wait_for_api_if_needed(harness, agent, error, load_settings=load_config) -> str | None:
     """仅在 API 故障时等待。恢复后返回模型名，其他错误交给客户端原来的重试逻辑。"""
+    raise_for_rejection_error(error)
     # 关闭时不读配置、不发探测请求，沿用各客户端原有的失败处理。
     if not api_wait_enabled():
         return None
