@@ -438,18 +438,49 @@ def build_segments(steps, calls, *, jiuwen=False, openclaw=False):
         target["reasoning_content"] = expected.get("reasoning_content", target["reasoning_content"])
         if not prompt or not isinstance(tools, list):
             raise SFTConversionError("分段缺少真实输入或工具定义格式异常")
-        change = _window_break(windows[-1][1], prompt, tools) if windows and not boundary else None
-        # Jiuwen 每轮将相同的纯文本提醒移到末尾。固定在本段首个目标前，仍校验完整历史。
-        if jiuwen and change and prompt[-1]["role"] == "user":
-            previous = windows[-1][1]
+        previous = windows[-1][1] if windows and not boundary else None
+        change = _window_break(previous, prompt, tools) if previous else None
+        if jiuwen and change:
+            # 只在合并成功时使用对齐后的副本，切段仍保留当次请求的真实历史。
+            aligned = prompt.copy()
             pos = previous["target_start_index"] - 1
+            old = previous["messages"][pos]
             text = prompt[-1]["content"]
-            if (pos < len(prompt) - 1 and prompt[-1] == previous["messages"][pos]
-                    and isinstance(text, str) and text.startswith("<system-reminder>")
-                    and text.rstrip().endswith("</system-reminder>")):
-                aligned = prompt[:pos] + [prompt[-1]] + prompt[pos:-1]
-                if _window_break(previous, aligned, tools) is None:
-                    prompt, change = aligned, None
+            moved = (pos < len(prompt) - 1 and prompt[pos]["role"] == "assistant"
+                     and old["role"] == prompt[-1]["role"] == "user"
+                     and all(isinstance(s, str) and s.startswith("<system-reminder>")
+                             and s.rstrip().endswith("</system-reminder>") for s in (old["content"], text)))
+            if moved:
+                aligned.insert(pos, aligned.pop())
+                # 仅张数变化时，合并窗口不再声明某一轮的具体张数。
+                if text != old["content"]:
+                    count = r"(?m)^- 本次请求附带图片：\d+ 张(?=，已作为图像内容直接提供，可直接查看像素作答。$)"
+                    neutral = re.sub(count, "- 本次请求附带图片", text)
+                    if neutral == re.sub(count, "- 本次请求附带图片", old["content"]):
+                        previous = dict(previous, messages=previous["messages"].copy())
+                        previous["messages"][pos] = aligned[pos] = dict(old, content=neutral)
+            # 仅当同一调用的重放参数只少了 call_goal 时，保留本段内模型原始输出。
+            for j in range(pos + 1, min(len(previous["messages"]), len(aligned))):
+                before = previous["messages"][j].get("tool_calls", [])
+                after = aligned[j].get("tool_calls", [])
+                if before == after:
+                    continue
+                after = after.copy()
+                for k, (a, b) in enumerate(zip(before, after)):
+                    if a == b or a["id"] != b["id"] or a["function"]["name"] != b["function"]["name"]:
+                        continue
+                    args = json.loads(a["function"]["arguments"])
+                    if not isinstance(args.pop("call_goal", None), str):
+                        continue
+                    replay = json.loads(b["function"]["arguments"])
+                    if json.dumps(args, sort_keys=True) == json.dumps(replay, sort_keys=True):
+                        after[k] = a
+                aligned[j] = dict(aligned[j], tool_calls=after)
+            change = _window_break(previous, aligned, tools)
+            if not change:
+                prompt = aligned
+            elif moved and (at := change.get("message_index")) is not None and at >= pos:
+                change["next_message_index"] = len(prompt) - 1 if at == pos else at - 1
         if not windows or boundary or change:
             meta = {"path": f"sft_segments/{len(windows)+1:04d}.json", "window_index": len(windows),
                     "boundary_source": "native_boundary" if boundary else "observed_context_change" if change else "initial",
