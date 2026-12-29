@@ -1411,7 +1411,7 @@ async function compareSegments(panel,r,parts,file) {
     }
     return;
   }
-  const at = change.message_index, old = a.messages[at], next = history[at];
+  const at = change.message_index, old = a.messages[at], next = history[change.next_message_index ?? at];
   if (Number.isInteger(at)) panel.append(el('h3','','历史第 '+(at+1)+' 条 · '+(roles.get(change.role || next?.role) || change.role || '消息')));
   const diffs = [];
   if (change.reason === 'tools_changed') diffs.push(['工具定义',a.tools,b.tools]);
