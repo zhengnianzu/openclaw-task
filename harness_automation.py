@@ -33,6 +33,12 @@ from user_simulator import User_simulator
 
 from src.api_health import api_wait_context
 from src.config import AutomationConfig, ConfigLoader, load_agent_model_configs
+from src.eval_isolation import (
+    EVAL_ISOLATION_HARDENED as _EVAL_ISOLATION_HARDENED,
+    RuntimeConfigRedactor,
+    isolate_file_vault,
+    restore_file_vault,
+)
 from scripts.task_status import run_stats
 
 import time as _time
@@ -142,11 +148,7 @@ def create_simulator(
     # 参与"文件隔离"的评审文件(oracle/rubrics/scoring)绝不能出现在注入 simulator 的目录树里,
     # 否则 simulator 会把 oracle.json 等路径透给 agent → 答案泄露(bug: file-leak)。
     # 收集所有 query 中 isolate_eval_files=True 的 evaluate.file_vault 绝对路径,从目录树剔除。
-    isolated_paths: set[str] = set()
-    for q in config.queries:
-        ev = getattr(q, "evaluate", None)
-        if ev is not None and getattr(ev, "isolate_eval_files", False):
-            isolated_paths.update(ev.file_vault.keys())
+    isolated_paths = set(config.isolated_eval_paths())
 
     user_directory = ""
     if user_dir_cfg:
@@ -237,35 +239,39 @@ class HarnessAutomation:
         logger.info("自动化任务系统 (harness_type=%s)", self.harness_type)
         logger.info("=" * 60)
 
-        if self.harness_type == "openclaw-tui":
-            return await self._run_openclaw_local()
-        elif self.harness_type == "hermes":
-            return await self._run_hermes()
-        elif self.harness_type == "opencode":
-            return await self._run_opencode()
-        elif self.harness_type == "claude-code":
-            return await self._run_claudecode()
-        elif self.harness_type == "openjiuwen":
-            return await self._run_openjiuwen()
-        elif self.harness_type == "codex":
-            return await self._run_codex()
-        elif self.harness_type == "pi":
-            return await self._run_pi()
-        elif self.harness_type == "grok":
-            return await self._run_grok()
-        elif self.harness_type == "codebuddy":
-            return await self._run_codebuddy()
-        elif self.harness_type == "dsh":
-            return await self._run_dsh()
-        elif self.harness_type in (
-            "jiuwenswarm-dev",
-            "jiuwenswarm-xiaoyi",
-        ):
-            return await self._run_jiuwenswarm()
-        elif self.harness_type == "taichu":
-            return await self._run_taichu()
-        else:
-            return await self._run_openclaw()
+        try:
+            if self.harness_type == "openclaw-tui":
+                return await self._run_openclaw_local()
+            elif self.harness_type == "hermes":
+                return await self._run_hermes()
+            elif self.harness_type == "opencode":
+                return await self._run_opencode()
+            elif self.harness_type == "claude-code":
+                return await self._run_claudecode()
+            elif self.harness_type == "openjiuwen":
+                return await self._run_openjiuwen()
+            elif self.harness_type == "codex":
+                return await self._run_codex()
+            elif self.harness_type == "pi":
+                return await self._run_pi()
+            elif self.harness_type == "grok":
+                return await self._run_grok()
+            elif self.harness_type == "codebuddy":
+                return await self._run_codebuddy()
+            elif self.harness_type == "dsh":
+                return await self._run_dsh()
+            elif self.harness_type in (
+                "jiuwenswarm-dev",
+                "jiuwenswarm-xiaoyi",
+            ):
+                return await self._run_jiuwenswarm()
+            elif self.harness_type == "taichu":
+                return await self._run_taichu()
+            else:
+                return await self._run_openclaw()
+        finally:
+            if hasattr(self.config, "all_isolated_eval_vault"):
+                restore_file_vault(self.config.all_isolated_eval_vault())
 
     async def _run_openclaw(self) -> Dict[str, Any]:
         from src.openclaw_client import (
@@ -759,6 +765,16 @@ class HarnessAutomation:
         """设置工作空间"""
         logger.info("设置工作空间...")
 
+        # TEAM-455 P0: 在复制任何文件到 workspace 之前,先将已加载入内存的敏感评测文件从源目录隔离删除,
+        # 并无条件向 setup_from_map / setup_agent_files 传入 excluded_content。
+        excluded = self.config.isolated_eval_paths()
+        exclude_sensitive = not (
+            hasattr(self.config, "_isolation_disabled_explicitly")
+            and self.config._isolation_disabled_explicitly()
+        )
+        if hasattr(self.config, "all_isolated_eval_vault"):
+            isolate_file_vault(self.config.all_isolated_eval_vault())
+
         user_dir_config = self.config.input_dir.user_dir
         content_root_path: Optional[str] = None
 
@@ -775,7 +791,11 @@ class HarnessAutomation:
                 map_path = self._resolve_map_file(user_dir_config.path, user_dir_config.map_file)
                 data_dir = str(content_root)
                 self.workspace_manager.setup_from_map(
-                    map_path, base_dir=data_dir, agent_name=self._primary_agent_name(),
+                    map_path,
+                    base_dir=data_dir,
+                    agent_name=self._primary_agent_name(),
+                    excluded_content=excluded,
+                    exclude_sensitive_eval=exclude_sensitive,
                 )
             else:
                 content_root_path = str(content_root)
@@ -788,6 +808,7 @@ class HarnessAutomation:
                 agent_skills=agent_config.skills,
                 agent_dir=self.config.input_dir.agent_dir,
                 content_root=content_root_path,
+                excluded_content=excluded,
             )
 
     @staticmethod
@@ -831,7 +852,9 @@ async def main(
     # 评估器按当前 Harness 和自己的模型配置探测服务。
     token = api_wait_context.set((automation.harness_type, automation.agent_overrides))
     try:
-        results = await automation.run()
+        # TEAM-455 P0: 运行期脱敏磁盘上的 config_file,结束后还原以便 run_stats 与调试复核不受影响。
+        with RuntimeConfigRedactor([config_file] if config_file else [], restore=True):
+            results = await automation.run()
     except Exception:
         logger.exception("任务执行过程中出现异常,仍将执行统计兜底")
         raise

@@ -15,6 +15,7 @@ from typing import Annotated, Any, Dict, List, Optional
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 from src.evaluator.evaluator import EvaluateConfig, Rubric
+from src.eval_isolation import discover_sensitive_eval_files
 
 logger = logging.getLogger("harness_automation")
 
@@ -190,6 +191,30 @@ class AutomationConfig(BaseModel):
     user_profile: str = Field("", description="用户画像兜底文本,profile_file 不存在时使用")
     simulator_config: Optional[str] = Field(None, description="模型配置 JSON 绝对路径,顶层 model/api_key/base_url 用于 user_simulator;可选嵌套 {agent_name: {model,api_key,base_url}} 用于覆盖 harness agent")
     user_max_turn: int = Field(5, description="多轮对话最大轮次")
+    # 扫描发现的同目录敏感评测文件(未显式出现在 *_ref 中,如冗余 user_queries.json/rubrics.json)
+    extra_eval_file_vault: Dict[str, str] = Field(default_factory=dict, exclude=True)
+
+    def _isolation_disabled_explicitly(self) -> bool:
+        eval_queries = [q.evaluate for q in self.queries if q.evaluate is not None]
+        return bool(eval_queries) and all(not ev.isolate_eval_files for ev in eval_queries)
+
+    def isolated_eval_paths(self) -> frozenset[str]:
+        paths = {
+            path for query in self.queries if query.evaluate and query.evaluate.isolate_eval_files
+            for path in query.evaluate.file_vault
+        }
+        if not self._isolation_disabled_explicitly():
+            paths.update(self.extra_eval_file_vault.keys())
+        return frozenset(paths)
+
+    def all_isolated_eval_vault(self) -> Dict[str, str]:
+        vault: Dict[str, str] = {}
+        if not self._isolation_disabled_explicitly():
+            vault.update(self.extra_eval_file_vault)
+        for query in self.queries:
+            if query.evaluate and query.evaluate.isolate_eval_files:
+                vault.update(query.evaluate.file_vault)
+        return vault
 
     @field_validator("gateway_ws_url", mode="before")
     @classmethod
@@ -279,6 +304,24 @@ def _resolve_evaluate_refs(config: "AutomationConfig", user_dir: Optional[Path])
             ev.file_vault[str(sp.resolve())] = scoring_text
 
         ev.resolve_runtime()  # 合成 scoring_spec
+
+    # 扩大清理范围(TEAM-455 P0): 除 *_ref 显式引用文件外,扫描 user_dir.path(含平铺与常见子目录)
+    # 中匹配敏感评测文件模式的文件,一并纳入隔离 vault。
+    if user_dir is not None and not config._isolation_disabled_explicitly():
+        already_vaulted = {
+            path: ""
+            for q in config.queries
+            if q.evaluate is not None
+            for path in q.evaluate.file_vault
+        }
+        content_root = config.input_dir.user_dir.content_root if config.input_dir.user_dir else None
+        discovered = discover_sensitive_eval_files(
+            user_dir,
+            content_root,
+            already_vaulted=already_vaulted,
+        )
+        if discovered:
+            config.extra_eval_file_vault.update(discovered)
 
 
 class ConfigLoader:
