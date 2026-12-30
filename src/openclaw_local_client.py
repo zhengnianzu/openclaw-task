@@ -125,8 +125,8 @@ class OpenclawPlatform:
 
     @property
     def supports_message_file(self) -> bool:
-        # 只有精确等于 2026.10.6 才启用新版本协议，其余保持 2026.6.6。
-        return self.version == "2026.10.6"
+        # 只有不等于（大于） 2026.6.6 才启用新版本协议
+        return self.version != "2026.6.6"
 
     @property
     def supports_sqlite_history(self) -> bool:

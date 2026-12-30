@@ -935,9 +935,9 @@ class ClaudecodeAgentManager:
             )
 
         # workspace 边界：claude CLI 及其子进程只能读写 agent workspace；
-        # ~/.claude（配置/session/workspace 根）与 ~/.claude.json（全局状态）
-        # 放行，workspace 根只读（evaluator 需要读主 agent 的产物）。
-        claude_home = Path("~/.claude").expanduser()
+        # ~/.claude（配置/session）与 ~/.claude.json（全局状态）由
+        # configs/workspace_guard.json 的 claude-code 策略放行，
+        # workspace 根只读（evaluator 需要读主 agent 的产物）。
         claude_state = Path("~/.claude.json").expanduser()
         if not claude_state.exists():
             # 让 Landlock 规则能挂到该文件上；缺失时给一个合法的空 JSON。
@@ -949,7 +949,7 @@ class ClaudecodeAgentManager:
             self.client.platform.cli_path,
             workspace,
             ro_roots=[self.workspace_manager.base_dir],
-            rw_roots=[claude_home, claude_state],
+            harness="claude-code",
         )
 
         self.client.register_agent_defaults(

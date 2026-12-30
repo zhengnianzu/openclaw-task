@@ -325,7 +325,7 @@ class CodebuddyAgent:
                     kwargs["codebuddy_code_path"] = make_workspace_shim(
                         real,
                         self._ensure_session_cwd(),
-                        rw_roots=[Path("~/.codebuddy").expanduser()],
+                        harness="codebuddy",
                     )
                 except Exception as exc:
                     logger.warning("CodeBuddy workspace 边界 shim 创建失败: %s", exc)

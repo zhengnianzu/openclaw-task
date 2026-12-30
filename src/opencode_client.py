@@ -356,11 +356,12 @@ class OpenCodeAgent:
             env["USERPROFILE"] = str(self._workspace.parent)
 
         # workspace 边界：opencode 及其子进程只能读写 workspace；
-        # HOME(=workspace 父级) 放行，opencode 的配置/session 存储都在这里。
+        # HOME(=workspace 父级) 整体只读，其下 opencode 自己的状态目录可写，
+        # 具体根见 configs/workspace_guard.json 的 opencode 策略。
         command = wrap_workspace_guard(
             command,
             self._workspace,
-            rw_roots=[self._workspace.parent],
+            harness="opencode",
         )
 
         # start_new_session=True: 创建独立进程组,便于用 os.killpg 清理子进程树

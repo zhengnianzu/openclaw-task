@@ -428,6 +428,7 @@ class CodexClient:
                 real,
                 self.codex_home,
                 rw_roots=[self.codex_home],
+                harness="codex",
             )
             if shim == real:
                 logger.warning("Codex workspace 边界已关闭(HARNESS_WORKSPACE_GUARD=0)")

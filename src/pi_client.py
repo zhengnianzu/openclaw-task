@@ -201,13 +201,12 @@ class PiAgent:
             )
 
         # workspace 边界：pi 及其子进程只能读写 workspace；
-        # ~/.pi/agent 放行（配置/skills/session 落盘）；
-        # ~/.pi/workspace 只读，供 evaluator 读取主 agent 产物。
+        # ~/.pi/agent 可写（配置/skills/session 落盘）、~/.pi/workspace 只读，
+        # 均由 configs/workspace_guard.json 的 pi 策略声明。
         command = wrap_workspace_guard(
             command,
             session_cwd,
-            ro_roots=[Path("~/.pi/workspace").expanduser()],
-            rw_roots=[Path("~/.pi/agent").expanduser()],
+            harness="pi",
         )
 
         process = await asyncio.create_subprocess_exec(

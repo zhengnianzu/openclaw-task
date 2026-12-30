@@ -494,8 +494,9 @@ class TaichuAgent:
             command = self._build_command(query_text, evidence_dir, opts)
 
             # workspace 边界：CLI 及其子进程只能读写 workspace；
-            # agent 自己的实例目录（session/meta/config）与 evidence 目录放行，
-            # 其余 agent 实例只读（evaluator 需要读主 agent 的产物）。
+            # agent 自己的实例目录与 evidence 目录放行，其余 agent 实例只读
+            # （evaluator 需要读主 agent 的产物）；静态根见
+            # configs/workspace_guard.json 的 taichu 策略。
             paths = self.client.paths
             command = wrap_workspace_guard(
                 command,
@@ -507,8 +508,13 @@ class TaichuAgent:
                 ],
                 rw_roots=[
                     paths.agent_root(self.agent_name),
+                    # 所有 agent 共用一个 user-data-root：会话库必须可写，
+                    # 否则多轮续接失败。
+                    paths.user_root / "history",
+                    paths.user_root / "interaction",
                     evidence_dir,
                 ],
+                harness="taichu",
             )
 
             try:

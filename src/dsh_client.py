@@ -211,7 +211,9 @@ def _guarded_launch_args(
     if not base:
         return None
     try:
-        shim = make_workspace_shim(base[0], workspace, rw_roots=[dsh_home])
+        shim = make_workspace_shim(
+            base[0], workspace, rw_roots=[dsh_home], harness="dsh"
+        )
     except Exception as exc:
         logger.warning("DSH workspace 边界 shim 创建失败: %s", exc)
         return None
