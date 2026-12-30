@@ -85,6 +85,10 @@ OC_RUNTIME = {
         "node": "/usr/local/node26/bin/node",
         "dir": "/usr/local/node26/lib/node_modules/openclaw",
     },
+    "2026.12.23": {
+        "node": "/usr/local/node26/bin/node",
+        "dir": "/usr/local/node26/lib/node_modules/openclaw",
+    },
 }
 
 
