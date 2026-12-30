@@ -828,6 +828,13 @@ async def main(
         config.harness_type = harness_type
 
     automation = HarnessAutomation(config)
+    # 启动即自检 workspace 边界：内核不支持/被关闭时打 ERROR，避免静默放行。
+    try:
+        from src.workspace_guard import log_status as _log_guard_status
+
+        _log_guard_status()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("workspace 边界自检失败: %s", exc)
     # 评估器按当前 Harness 和自己的模型配置探测服务。
     token = api_wait_context.set((automation.harness_type, automation.agent_overrides))
     try:

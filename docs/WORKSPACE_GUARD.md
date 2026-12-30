@@ -41,6 +41,30 @@ Linux Landlock 边界。
 | `HARNESS_WORKSPACE_GUARD_REQUIRED` | 关 | `1` 时内核不支持 Landlock 直接拒绝启动 harness |
 | `HARNESS_WORKSPACE_GUARD_RO` | 空 | 额外只读根，`os.pathsep` 分隔 |
 | `HARNESS_WORKSPACE_GUARD_RW` | 空 | 额外可写根，`os.pathsep` 分隔 |
+| `HARNESS_WORKSPACE_GUARD_TARGET` | 自动 | harness 源码根（受保护区），tar 部署后建议显式设置 |
+
+## 排障：边界"看起来没生效"
+
+2026-12-29 的 `2612292058-admin2612292054-fd29` 实例就是典型：5 个任务全部
+读到 `openclaw-task/llm_proxy_lite/app.py`，没有任何 `Permission denied`。
+根因有两条，都已在代码里修掉：
+
+1. **`shutil.which("codex")` 返回 None，shim 静默不创建**。SDK 用的是
+   `codex_cli_bin` 里钉死的二进制，不在 PATH 上。现在改用
+   `_resolve_codex_binary()`（`codex_cli_bin` → `openai_codex` →
+   `shutil.which`），并在失败时打 `ERROR`。
+2. **`protected_roots()` 依赖 `__file__`**，tar 部署后 Python 运行时目录
+   落在受保护区内被误判，且失败路径静默。现在 target 显式传递。
+
+现场核验方式（任务结束后）：
+
+```bash
+cat ~/.codex/workspace/.sessions/<session>/.workspace_guard_status.json
+# applied=true 才算生效；不存在 → shim 根本没跑起来
+```
+
+日志里应同时出现 `workspace 边界已挂载: <real> -> <shim>` 与
+`workspace 边界已启用(landlock vN)`。
 
 ## 各 harness 接入点
 
@@ -70,13 +94,21 @@ Bash 照常被自动批准并真正运行，只是访问 workspace 外的路径�
 
 ## 额外加固
 
-- **受保护路径过滤**：`protected_roots()` 把 repo（`openclaw-task`）、repo 父目录
-  （任务配置/rubrics/日志）和 `~/workspace` 列为受保护；任何放行根只要与它们
-  重叠就会被丢弃并打 `ERROR` 日志，防止 `sys.prefix`、PATH 解析等把 repo 意外带进来。
+- **受保护路径过滤**：`protected_roots()` 把 harness 源码根（`openclaw-task/`）、
+  其父目录（任务级 `config/`、`logs/`、`standard_output/`）、启动 cwd 与
+  `~/workspace` 列为受保护。可写根只要与它们有任何重叠就丢弃；只读根只在
+  「会成为受保护区祖先」时丢弃（二进制的所在目录在受保护区内则保留 + 告警，
+  否则运行时直接崩）。
+- **target 不再依赖 `__file__`**：tar 部署后本模块可能不在边界内，因此
+  shim 显式传 `--target <repo>`，也可用 `HARNESS_WORKSPACE_GUARD_TARGET` 指定。
 - **/dev 白名单**：只放行 `null/zero/full/random/urandom/tty/ptmx/pts/shm`；
   `/dev/mem`、`/dev/kmem`、`/dev/port` 等一律拒绝。
 - **/proc 穿越**：实测 `/proc/<pid>/root/...`、`/proc/<pid>/environ` 会被 Landlock
   拒绝（目标不在放行根内），`/proc/self` 正常可用。
+- **状态落盘**：边界生效后会在 workspace 写 `.workspace_guard_status.json`
+  （`applied`、`landlock_abi`、`rw`/`ro`、kernel、pid），任务结束后可直接核验。
+- **启动自检**：`harness_automation.main()` 与 Codex 客户端启动时调用
+  `log_status()`，内核不支持会打 `ERROR` 而不是静默放行。
 
 ## 已知取舍
 

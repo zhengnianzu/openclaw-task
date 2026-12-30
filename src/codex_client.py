@@ -21,6 +21,7 @@ from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from src.api_health import execute_with_api_recovery
 from src.config import AgentModelConfig, warn_agent_model_conflict
 from src.workspace import BaseWorkspaceManager, copy_path
+from src.workspace_guard import log_status as log_guard_status
 from src.workspace_guard import make_shim as make_workspace_shim
 
 logger = logging.getLogger("harness_automation")
@@ -28,6 +29,31 @@ logger = logging.getLogger("harness_automation")
 
 class CodexHarnessError(RuntimeError):
     """Codex SDK、配置或返回结果不可用。"""
+
+
+def _resolve_codex_binary() -> Optional[str]:
+    """定位 SDK 实际会 spawn 的 codex 可执行文件。
+
+    SDK 优先使用 ``codex_cli_bin`` 里钉死的运行时，其次才看 PATH 上的
+    ``codex``；两者都要覆盖，否则 shim 会挂到不存在的路径上。
+    """
+    try:
+        from codex_cli_bin import bundled_codex_path
+
+        path = bundled_codex_path()
+        if path and Path(path).exists():
+            return str(path)
+    except Exception:
+        pass
+    try:
+        from openai_codex.client import _installed_codex_path  # type: ignore
+
+        path = _installed_codex_path()
+        if path and Path(path).exists():
+            return str(path)
+    except Exception:
+        pass
+    return shutil.which("codex")
 
 
 @dataclass
@@ -390,22 +416,32 @@ class CodexClient:
 
     def _guarded_codex_bin(self) -> Optional[str]:
         """把 codex 可执行文件包成 workspace 边界 shim；找不到时返回 None。"""
-        real = shutil.which("codex")
+        real = _resolve_codex_binary()
         if not real:
+            logger.error(
+                "Codex workspace 边界未生效：找不到 codex 可执行文件，"
+                "agent 仍可读取 workspace 外文件。"
+            )
             return None
         try:
-            return make_workspace_shim(
+            shim = make_workspace_shim(
                 real,
                 self.codex_home,
                 rw_roots=[self.codex_home],
             )
+            if shim == real:
+                logger.warning("Codex workspace 边界已关闭(HARNESS_WORKSPACE_GUARD=0)")
+            else:
+                logger.info("Codex workspace 边界已挂载: %s -> %s", real, shim)
+            return shim
         except Exception as exc:  # 边界不可用时不阻断启动
-            logger.warning("Codex workspace 边界 shim 创建失败: %s", exc)
+            logger.error("Codex workspace 边界 shim 创建失败，边界未生效: %s", exc)
             return None
 
     async def __aenter__(self) -> "CodexClient":
         # workspace 边界：codex app-server 及其全部子进程只读写 ~/.codex
         # （含各 agent workspace 与配置）；其他任务数据/答案不可见。
+        log_guard_status()
         guarded_bin = self._guarded_codex_bin()
         config_kwargs: Dict[str, Any] = {
             "env": {"CODEX_HOME": str(self.codex_home.resolve())},

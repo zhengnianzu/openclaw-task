@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import os
 import shlex
@@ -106,6 +107,27 @@ def landlock_abi() -> int:
         return int(abi)
     except Exception:
         return -1
+
+
+def landlock_error() -> str:
+    """诊断信息：ABI 查询失败时的 errno 与内核版本。"""
+    try:
+        libc = _libc()
+        ctypes.set_errno(0)
+        abi = libc.syscall(
+            _SYS_CREATE_RULESET,
+            None,
+            ctypes.c_size_t(0),
+            ctypes.c_uint32(_LANDLOCK_CREATE_RULESET_VERSION),
+        )
+        errno = ctypes.get_errno()
+        uname = os.uname()
+        return (
+            f"abi={abi} errno={errno} kernel={uname.release} "
+            f"arch={uname.machine} python={sys.version.split()[0]}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"probe failed: {type(exc).__name__}: {exc}"
 
 
 def _access_bits(abi: int) -> int:
@@ -268,17 +290,40 @@ def _env_roots(name: str) -> list[str]:
 # 受保护路径（答案 / 任务配置 / harness 源码）
 # ---------------------------------------------------------------------------
 
-# 本文件位于 <repo>/src/workspace_guard.py
-_REPO_ROOT = Path(__file__).resolve().parents[1]
+# 本文件位于 <repo>/src/workspace_guard.py；但经 tar 部署后本路径可能不在
+# 边界内（脚本自己也被挡住），所以以「调用方显式传入 + 环境变量 + 运行时推断」
+# 为准，不单独依赖 __file__。
+_ENV_TARGET = "HARNESS_WORKSPACE_GUARD_TARGET"
 
 
-def protected_roots() -> list[Path]:
-    """返回绝不允许出现在放行列表里的路径（含其子树）。"""
-    roots = [_REPO_ROOT]
-    # 任务数据（rubrics/task_config/logs/standard_output）通常与 repo 同级，
-    # 例如 <task_root>/openclaw-task 与 <task_root>/config。以 repo 的父目录
-    # 兜底，避免 HOME 被 harness 改写时保护列表失效。
-    roots.append(_REPO_ROOT.parent)
+def repo_root(target: str | os.PathLike | None = None) -> Path:
+    """harness 源码根（openclaw-task/）的绝对路径。"""
+    if target:
+        return Path(target).expanduser().resolve()
+    raw = os.environ.get(_ENV_TARGET)
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return Path(__file__).resolve().parents[1]
+
+
+def protected_roots(target: str | os.PathLike | None = None) -> list[Path]:
+    """返回绝不允许出现在放行列表里的路径（含其子树）。
+
+    - harness 源码根（rubrics、task config、llm_proxy 的落点）；
+    - harness 源码根的父目录（任务级的 config/、logs/、standard_output/）；
+    - 启动 cwd（仅当源码根在其下，避免把 $HOME 或 / 误当受保护区）；
+    - ~/workspace（评测材料常见落点）。
+    """
+    root = repo_root(target)
+    roots = [root, root.parent]
+    try:
+        cwd = Path.cwd().resolve()
+        # 只有 cwd 确实是源码根的祖先时才算受保护区，防止 cwd=/ 时全盘封死。
+        if cwd != Path("/") and cwd not in root.parents and cwd != root:
+            if root in cwd.parents:
+                roots.append(cwd)
+    except OSError:
+        pass
     roots.append(Path.home() / "workspace")
     for env in ("OPENCLAW_REPO_DIR", "TASK_CONFIG_DIR", "RUBRICS_DIR", "OPENCLAW_STANDARD_OUTPUT"):
         raw = os.environ.get(env)
@@ -302,19 +347,53 @@ def _overlaps(root: str | os.PathLike, protected: Path) -> bool:
     return rp == protected or rp in protected.parents or protected in rp.parents
 
 
-def _filter_exposed(roots: Sequence[str], kind: str) -> list[str]:
-    protected = protected_roots()
+def _is_ancestor_of_protected(root: str | os.PathLike, protected: Path) -> bool:
+    """root 是否为受保护路径的祖先（或相等）——这种放行会直接暴露受保护区。"""
+    try:
+        rp = Path(root).resolve()
+    except OSError:
+        return False
+    return rp == protected or rp in protected.parents
+
+
+def _filter_exposed(roots: Sequence[str], kind: str, target: str | os.PathLike | None = None) -> list[str]:
+    """剔除会暴露受保护区的放行根。
+
+    - 可写根：与受保护区有任何重叠（含位于其内部）一律剔除；
+    - 只读根：仅剔除**暴露**受保护区的根（即是受保护区的祖先）；
+      位于受保护区内部的小目录（解释器/二进制所在目录）保留并告警，
+      否则会直接把运行时打断，导致 harness 无法启动。
+    """
+    protected = protected_roots(target)
     kept: list[str] = []
     for path in roots:
-        hit = next((p for p in protected if _overlaps(path, p)), None)
-        if hit is not None:
+        exposed = next((p for p in protected if _is_ancestor_of_protected(path, p)), None)
+        if exposed is not None:
             logger.error(
                 "workspace_guard: 拒绝放行%s根 %s（会暴露受保护路径 %s）",
                 kind,
                 path,
-                hit,
+                exposed,
             )
             continue
+        if kind == "可写":
+            unsafe = next((p for p in protected if _overlaps(path, p)), None)
+            if unsafe is not None:
+                logger.error(
+                    "workspace_guard: 拒绝放行可写根 %s（与受保护路径 %s 重叠）",
+                    path,
+                    unsafe,
+                )
+                continue
+        else:
+            inside = next((p for p in protected if _overlaps(path, p)), None)
+            if inside is not None:
+                logger.warning(
+                    "workspace_guard: 只读根 %s 位于受保护区内（%s），"
+                    "为保证运行时可用而保留，请确认它不是答案目录",
+                    path,
+                    inside,
+                )
         kept.append(path)
     return kept
 
@@ -329,36 +408,40 @@ def apply(
     *,
     ro_roots: Sequence[str] = (),
     rw_roots: Sequence[str] = (),
+    target: str | os.PathLike | None = None,
 ) -> int:
-    """对当前进程施加 Landlock 边界；返回 ABI 版本（0 表示未启用）。"""
+    """对当前进程施加 Landlock 边界；返回 ABI 版本（0 表示未启用）。
+
+    target: harness 源码根（openclaw-task/），用于排除受保护路径。
+    """
     if not enabled():
         return 0
     abi = landlock_abi()
     if abi < 1:
-        msg = "内核不支持 Landlock，workspace 边界未生效"
+        msg = f"内核不支持 Landlock，workspace 边界未生效: {landlock_error()}"
         if _required():
             raise RuntimeError(msg)
         logger.warning(msg)
         return 0
 
     ws = str(Path(workspace).expanduser().resolve())
-    for item in protected_roots():
+    for item in protected_roots(target):
         if _overlaps(ws, item):
             msg = f"workspace {ws} 与受保护路径 {item} 重叠，无法建立有效边界"
             logger.error("workspace_guard: %s", msg)
             if _required():
                 raise RuntimeError(msg)
-
     ro = _filter_exposed(
         list(dict.fromkeys(default_ro_roots() + _env_roots("HARNESS_WORKSPACE_GUARD_RO") + _expand(ro_roots))),
         "只读",
+        target,
     )
     rw_extra = [
         p
         for p in dict.fromkeys(default_rw_roots() + _env_roots("HARNESS_WORKSPACE_GUARD_RW") + _expand(rw_roots))
         if p != ws
     ]
-    rw = [ws] + _filter_exposed(rw_extra, "可写")
+    rw = [ws] + _filter_exposed(rw_extra, "可写", target)
 
     libc = _libc()
     bits = _access_bits(abi)
@@ -409,7 +492,41 @@ def apply(
         rw,
         ro,
     )
+    _write_marker(ws, applied=True, abi=abi, rw=rw, ro=ro)
     return abi
+
+
+_STATUS_FILE = ".workspace_guard_status.json"
+
+
+def _write_marker(
+    workspace: str,
+    *,
+    applied: bool,
+    abi: int = 0,
+    rw: Sequence[str] = (),
+    ro: Sequence[str] = (),
+    error: str = "",
+) -> None:
+    """把边界状态写进 workspace，便于任务结束后核验是否真的生效。"""
+    try:
+        payload = {
+            "applied": applied,
+            "landlock_abi": abi,
+            "error": error,
+            "workspace": workspace,
+            "target": str(repo_root()),
+            "rw": list(rw),
+            "ro": list(ro),
+            "pid": os.getpid(),
+            "kernel": os.uname().release,
+        }
+        Path(workspace, _STATUS_FILE).write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +549,7 @@ def _write_shim(
     workspace: str,
     ro_roots: Sequence[str],
     rw_roots: Sequence[str],
+    target: str | os.PathLike | None = None,
 ) -> None:
     args = [
         sys.executable,
@@ -439,8 +557,12 @@ def _write_shim(
         str(Path(__file__).resolve()),
         "--root",
         workspace,
+        "--target",
+        str(repo_root(target)),
     ]
-    for item in dict.fromkeys(_expand(ro_roots)):
+    # 真身及其所在目录必须可读可执行，否则限制后 exec 会失败。
+    auto_ro = [str(Path(real).parent), str(Path(real).parent.parent)]
+    for item in dict.fromkeys([*auto_ro, *_expand(ro_roots)]):
         args += ["--ro", item]
     for item in dict.fromkeys(_expand(rw_roots)):
         args += ["--rw", item]
@@ -458,6 +580,7 @@ def make_shim(
     ro_roots: Sequence[str] = (),
     rw_roots: Sequence[str] = (),
     name: str | None = None,
+    target: str | os.PathLike | None = None,
 ) -> str:
     """生成一个 shim 脚本并返回其路径；shim 会先施加 Landlock 再 exec 真身。"""
     real = str(Path(real_bin).expanduser().resolve())
@@ -467,7 +590,7 @@ def make_shim(
     ident = name or Path(real).name
     digest = abs(hash((real, ws, tuple(ro_roots), tuple(rw_roots), _strict_policy())))
     shim_path = Path(_shim_dir()) / f"{ident}-{digest:x}"
-    _write_shim(shim_path, real, ws, ro_roots, rw_roots)
+    _write_shim(shim_path, real, ws, ro_roots, rw_roots, target)
     return str(shim_path)
 
 
@@ -478,6 +601,7 @@ def make_path_shim(
     *,
     ro_roots: Sequence[str] = (),
     rw_roots: Sequence[str] = (),
+    target: str | os.PathLike | None = None,
 ) -> str:
     """生成一个以 ``exe_name`` 命名的 shim 目录，用于 PATH 拦截。
 
@@ -489,7 +613,7 @@ def make_path_shim(
         return str(Path(real).parent)
     ws = str(Path(workspace).expanduser().resolve())
     shim_dir = Path(tempfile.mkdtemp(prefix="harness-wsguard-path-"))
-    _write_shim(shim_dir / exe_name, real, ws, ro_roots, rw_roots)
+    _write_shim(shim_dir / exe_name, real, ws, ro_roots, rw_roots, target)
     return str(shim_dir)
 
 
@@ -499,6 +623,7 @@ def wrap_command(
     *,
     ro_roots: Sequence[str] = (),
     rw_roots: Sequence[str] = (),
+    target: str | os.PathLike | None = None,
 ) -> list[str]:
     """把一条命令包成 ``python -I workspace_guard.py --root WS -- cmd...``。"""
     if not command or not enabled():
@@ -515,6 +640,8 @@ def wrap_command(
         str(Path(__file__).resolve()),
         "--root",
         ws,
+        "--target",
+        str(repo_root(target)),
     ]
     for path in dict.fromkeys(_expand(ro_roots)):
         args += ["--ro", path]
@@ -525,6 +652,45 @@ def wrap_command(
 
 
 # ---------------------------------------------------------------------------
+# 诊断
+# ---------------------------------------------------------------------------
+
+
+def status() -> dict:
+    """返回当前环境能否真正建立边界，用于启动自检与日志。"""
+    abi = landlock_abi()
+    info = {
+        "enabled": enabled(),
+        "landlock_abi": abi,
+        "landlock_error": None if abi >= 1 else landlock_error(),
+        "target": str(repo_root()),
+        "platform": sys.platform,
+    }
+    return info
+
+
+def log_status() -> dict:
+    """把边界可用性打到 ERROR/WARNING，避免静默失效。"""
+    info = status()
+    if not info["enabled"]:
+        logger.warning("workspace 边界已关闭(HARNESS_WORKSPACE_GUARD=0)")
+    elif info["landlock_abi"] < 1:
+        logger.error(
+            "workspace 边界未生效：内核不支持或禁用了 Landlock（%s）。"
+            "harness 可读 workspace 外文件。设置 HARNESS_WORKSPACE_GUARD_REQUIRED=1 "
+            "可让任务直接失败而不是静默放行。",
+            info["landlock_error"],
+        )
+    else:
+        logger.info(
+            "workspace 边界可用：landlock v%s, target=%s",
+            info["landlock_abi"],
+            info["target"],
+        )
+    return info
+
+
+# ---------------------------------------------------------------------------
 # 独立执行入口
 # ---------------------------------------------------------------------------
 
@@ -532,8 +698,10 @@ def wrap_command(
 def _main(argv: Sequence[str]) -> int:
     import argparse
 
+    logging.basicConfig(level=logging.INFO, format="[workspace_guard] %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(prog="workspace_guard")
     parser.add_argument("--root", required=True, help="可读写 workspace 根")
+    parser.add_argument("--target", default=None, help="harness 源码根（受保护）")
     parser.add_argument("--ro", action="append", default=[], help="额外只读根")
     parser.add_argument("--rw", action="append", default=[], help="额外可写根")
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -545,8 +713,10 @@ def _main(argv: Sequence[str]) -> int:
     if not cmd:
         parser.error("缺少要执行的命令")
 
-    apply(ns.root, ro_roots=ns.ro, rw_roots=ns.rw)
-    os.execvpe(cmd[0], cmd, os.environ)
+    apply(ns.root, ro_roots=ns.ro, rw_roots=ns.rw, target=ns.target)
+    # 边界生效后 PATH 上的运行时目录已受限；用 execv（不重新查 PATH）避免
+    # 受限环境下 PATH 探测失败。
+    os.execv(cmd[0], cmd)
     return 127
 
 
