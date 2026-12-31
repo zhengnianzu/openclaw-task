@@ -551,7 +551,7 @@ def main() -> None:
     parser.add_argument(
             "--harness",
             default=None,
-            help="harness类型(openclaw|hermes|claude-code|dsh|opencode|pi|grok|openjiuwen|jiuwenswarm; 不指定则使用配置文件中的 harness_type,缺省为 openclaw)"
+            help="harness类型(openclaw|hermes|claude-code|codebuddy|dsh|opencode|pi|grok|openjiuwen|jiuwenswarm; 不指定则使用配置文件中的 harness_type,缺省为 openclaw)"
     )
     args = parser.parse_args()
 

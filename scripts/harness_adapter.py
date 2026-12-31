@@ -4,8 +4,17 @@ harness 轨迹落盘位置 (沙箱内路径, 脚本在沙箱里被 harness_autom
   - hermes     : ~/.hermes/profiles/<agent-name>/sessions/session_*.json
   - claude-code: ~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl
                  (主 agent 目录名不含 "evaluator"; evaluator 目录名含 "evaluator")
-  - dsh        : ~/.dsh/sessions/<agent>/<session_name>/<encoded-cwd>/
-                 <agent>-<session_name>/session.jsonl.zstd  (zstd 压缩事件流)
+  - codebuddy  : ~/.codebuddy/projects/<encoded-cwd>/<session-id>.jsonl
+                 (事件流: message/function_call/function_call_result; evaluator 目录名含
+                  workspace-evaluator; token 多数挂在 step 最后一个 function_call 的
+                  providerData.usage/rawUsage，按 providerData.messageId 去重)
+  - dsh        : ~/.dsh/sessions/<encoded-cwd>/<agent>-<session_name>/
+                 session.v4.jsonl.zstd  (zstd 压缩事件流)
+                 <encoded-cwd> 是会话 workspace 的编码路径(不是 agent 名):
+                 /home/ma-user/.dsh/workspace/.sessions/query1_<run_id>
+                 → --home-ma-user-.dsh-workspace-.sessions-query1_<run_id>--
+                 故 main/evaluator 靠 workspace[-<agent>] 区分, 不是 ~/.dsh/sessions/<agent>/。
+                 旧版 0.1.x 为 session.jsonl.zstd / session.jsonl。
   - opencode   : <HOME>/.local/share/opencode/opencode.db (SQLite, 所有 session 共用一个库)
                  harness 把 HOME 改到 workspace 父级, 所以实际是
                  ~/.config/opencode/.local/share/opencode/opencode.db;
@@ -41,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 from collections import Counter
@@ -54,7 +64,62 @@ except ImportError:  # 部署环境缺 zstandard 时降级:DSH 轨迹解析返�
     zstandard = None
 
 evaluator_agent = "evaluator"
+logger = logging.getLogger("harness_automation")
 _EVAL_COMP_RE = re.compile(r'"completion"\s*:\s*(null|-?[0-9.]+)')
+
+
+def _verdict_from_text(txt: str) -> Tuple[bool, Optional[float]]:
+    """从裁决原文里正则抓 completion（与 task_status 同口径）。"""
+    matches = _EVAL_COMP_RE.findall(txt or "")
+    if not matches:
+        return True, None
+    value = matches[-1]
+    return True, (None if value == "null" else float(value))
+
+
+def _eval_traj_rounds_from_jsonl(path: Path) -> List[str]:
+    """按轮聚合通用 jsonl 轨迹的 assistant 文本（基类兜底用）。
+
+    openclaw 行 type=message + message.role；claude-code 行 type=assistant +
+    message.role。CodeBuddy 使用顶层 role，走自己的 override。
+    """
+    rounds: Dict[Any, str] = {}
+    order: List[Any] = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line_idx, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict) or obj.get("type") not in ("assistant", "message"):
+                continue
+            msg = obj.get("message") or {}
+            if msg.get("role") != "assistant":
+                continue
+            key = msg.get("id")
+            if key is None:
+                key = f"__line{line_idx}"
+            content = msg.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "\n".join(
+                    block.get("text", "")
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+            else:
+                text = ""
+            if key not in rounds:
+                rounds[key] = text
+                order.append(key)
+            else:
+                rounds[key] += "\n" + text
+    return [rounds[key] for key in order]
+
 
 # ============================================================================
 # harness 适配器
@@ -531,13 +596,29 @@ class ClaudeCodeAdapter(HarnessAdapter):
 
 
 def _read_dsh_events(zst_path: Path) -> List[Dict[str, Any]]:
-    if zstandard is None or not os.path.isfile(zst_path):
+    """读取 DSH SDK 会话事件流(``session.v4.jsonl.zstd`` 或未压缩 ``session.v4.jsonl``)。
+
+    DSH 0.3.x 的 runtime 只落压缩版(见 ``docs/DEEPSEEK_HARNESS_INTEGRATION.md``),
+    旧 0.1.x 落未压缩 ``session.jsonl``; 两者都是逐行 JSON 事件, 统一按行解析,
+    坏行跳过(会话被强杀时末行常被截断)。
+    """
+    if not os.path.isfile(zst_path):
         return []
     try:
-        dctx = zstandard.ZstdDecompressor()
-        with open(zst_path, "rb") as f:
-            text = dctx.stream_reader(f).read().decode("utf-8", errors="replace")
-    except (OSError, ValueError, zstandard.ZstdError):
+        if str(zst_path).endswith((".zstd", ".zst")):
+            if zstandard is None:
+                return []
+            dctx = zstandard.ZstdDecompressor()
+            with open(zst_path, "rb") as f:
+                text = dctx.stream_reader(f).read().decode("utf-8", errors="replace")
+        else:
+            with open(zst_path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+    except (OSError, ValueError) as exc:
+        logger.debug("读取 DSH 会话失败 %s: %s", zst_path, exc)
+        return []
+    except Exception as exc:  # zstandard.ZstdError 及解压中途损坏
+        logger.debug("解压 DSH 会话失败 %s: %s", zst_path, exc)
         return []
     events: List[Dict[str, Any]] = []
     for line in text.splitlines():
@@ -553,77 +634,463 @@ def _read_dsh_events(zst_path: Path) -> List[Dict[str, Any]]:
     return events
 
 
-class DshAdapter(HarnessAdapter):
-    name = "dsh"
+def _dsh_message_parts(msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """取 assistant/tool 消息的 content 部件列表(统一成 list[dict])。"""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return [p for p in content if isinstance(p, dict)]
+    return []
+
+
+class CodebuddyAdapter(HarnessAdapter):
+    """CodeBuddy (codebuddy-agent-sdk) 轨迹适配器。
+
+    沙箱落盘: ``~/.codebuddy/projects/<encoded-cwd>/<session-id>.jsonl``
+    (每行一个事件；cwd 为 session 独立目录，目录名含 workspace-evaluator 的是
+    evaluator 轨迹)。
+
+    事件形态:
+      - ``type=message, role=assistant``: 一轮模型回复，content 为
+        ``[{"type":"output_text","text":...}]``；providerData 带 messageId/stepSeq/model。
+      - ``type=function_call``: 工具调用，name/arguments/callId；同一 step 的多个
+        工具调用共享 providerData.messageId。
+      - ``type=function_call_result``: 工具结果，按 callId 与 function_call 配对。
+      - token 用量不一定落在 assistant message 上：多数版本挂在**该 step 最后一个**
+        function_call 的 ``providerData.usage`` / ``rawUsage`` / ``message.usage``；
+        所以按 providerData.messageId 去重，assistant 与 function_call 两处都收。
+    """
+
+    name = "codebuddy"
 
     def find_trajectory(self, agent_name: str) -> Optional[Path]:
-        """定位指定 agent 的 DSH 压缩轨迹。
-
-        布局: ~/.dsh/sessions/<agent>/<session_name>/<encoded-cwd>/<agent>-<session_name>/
-              session.jsonl.zstd
-        多次运行时取 session_name 目录最新者 (按目录名字典序, 形如 *_YYYYMMDDTHHMMSS)。
-        """
-        agent_dir = Path(f"~/.dsh/sessions/{agent_name}").expanduser()
-        if not agent_dir.is_dir():
+        """定位指定 agent 最大的 session jsonl；evaluator 目录名含 evaluator。"""
+        projects = Path("~/.codebuddy/projects").expanduser()
+        if not projects.is_dir():
             return None
-        # 收集所有 session_name 目录下深度为 2 的 session.jsonl.zstd
+        want_eval = (agent_name == evaluator_agent)
         cands: List[Path] = []
-        for session_dir in agent_dir.iterdir():
-            if not session_dir.is_dir():
+        for d in projects.iterdir():
+            if not d.is_dir():
                 continue
-            for encoded_dir in session_dir.iterdir():
-                if not encoded_dir.is_dir():
-                    continue
-                for leaf in encoded_dir.iterdir():
-                    if not leaf.is_dir():
-                        continue
-                    p = leaf / "session.jsonl.zstd"
-                    if p.is_file():
-                        cands.append(p)
+            is_eval = evaluator_agent in d.name.lower()
+            if is_eval != want_eval:
+                continue
+            cands.extend(
+                p for p in d.iterdir()
+                if p.is_file() and p.suffix == ".jsonl"
+            )
         if not cands:
             return None
-        # session_name 形如 eval_test_20260902T141638, 字典序 = 时间序, 取最大
-        return max(cands, key=lambda p: p.parent.parent.parent.name)
+        return max(cands, key=lambda p: p.stat().st_size)
+
+    @staticmethod
+    def _usage_numbers(obj: Dict[str, Any]) -> Optional[Tuple[int, int, int]]:
+        """从一条事件里提取 (input, output, reasoning)。
+
+        兼容三种形态:
+          - message.usage: {input_tokens, output_tokens}
+          - providerData.usage: {inputTokens, outputTokens, outputTokensDetails}
+          - providerData.rawUsage: {prompt_tokens, completion_tokens,
+            completion_tokens_details.reasoning_tokens, completion_thinking_tokens}
+        """
+        provider = obj.get("providerData") or {}
+        candidates: List[Dict[str, Any]] = []
+        msg_usage = (obj.get("message") or {}).get("usage")
+        if isinstance(msg_usage, dict):
+            candidates.append(msg_usage)
+        if isinstance(provider.get("usage"), dict):
+            candidates.append(provider["usage"])
+        if isinstance(provider.get("rawUsage"), dict):
+            candidates.append(provider["rawUsage"])
+
+        primary: Optional[Dict[str, Any]] = None
+        for usage in candidates:
+            has_input = any(k in usage for k in ("input_tokens", "inputTokens", "prompt_tokens"))
+            has_output = any(k in usage for k in ("output_tokens", "outputTokens", "completion_tokens"))
+            if has_input or has_output:
+                primary = usage
+                break
+        if primary is None:
+            return None
+
+        inp = int(
+            primary.get("input_tokens")
+            or primary.get("inputTokens")
+            or primary.get("prompt_tokens")
+            or 0
+        )
+        out = int(
+            primary.get("output_tokens")
+            or primary.get("outputTokens")
+            or primary.get("completion_tokens")
+            or 0
+        )
+        # reasoning 可能只出现在 rawUsage / providerData.usage 的 details 里，
+        # 而 message.usage 只有 input/output；逐个候选取最大值，避免漏计或重复。
+        reasoning_values: List[int] = []
+        for usage in candidates:
+            details = usage.get("completion_tokens_details")
+            if isinstance(details, dict):
+                reasoning_values.append(int(details.get("reasoning_tokens") or 0))
+            reasoning_values.append(int(usage.get("completion_thinking_tokens") or 0))
+            out_details = usage.get("outputTokensDetails")
+            if isinstance(out_details, list):
+                reasoning_values.append(sum(
+                    int(d.get("reasoning_tokens") or 0)
+                    for d in out_details if isinstance(d, dict)
+                ))
+            reasoning_values.append(int(usage.get("reasoning_tokens") or 0))
+        reasoning = max(reasoning_values or [0])
+        return inp, out, reasoning
 
     def analyze(self, path: Path, agent_name: str) -> Dict[str, int]:
-        """分析 DSH 压缩事件流轨迹 (主 agent)。
+        """统计 assistant 轮数、工具调用与 token；口径对齐 ClaudeCodeAdapter。"""
+        tool_calls = 0
+        assistant_rounds = 0
+        round_tools: Dict[str, int] = {}
+        round_usage: Dict[str, Tuple[int, int, int]] = {}
+        seen_rounds: set = set()
 
-        返回 {tool_calls, plain_rounds, assistant_rounds, *_tokens}, 口径同其他 harness:
-          tool_calls       : assistant/message 的 content 中 type=="tool-call" 部件总数
-          plain_rounds     : 不带 tool-call 的 assistant/message 轮数 (只有 text/reasoning)
-          assistant_rounds : assistant/message 事件数 (组装好的整条消息, 非流式 chunk)
-          *_tokens         : 每条 assistant/message 的 data.usage 累加
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line_idx, line in enumerate(f):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                provider = obj.get("providerData") or {}
+                etype = obj.get("type")
+
+                if etype == "message" and obj.get("role") == "assistant":
+                    # API 失败占位消息不是有效回复，不计轮次/用量。
+                    if provider.get("error") or provider.get("skipRun"):
+                        continue
+                    key = str(
+                        provider.get("messageId")
+                        or obj.get("id")
+                        or f"__line{line_idx}"
+                    )
+                    if key not in seen_rounds:
+                        seen_rounds.add(key)
+                        assistant_rounds += 1
+                        round_tools.setdefault(key, 0)
+                    if key not in round_usage:
+                        numbers = self._usage_numbers(obj)
+                        if numbers is not None:
+                            round_usage[key] = numbers
+                    continue
+
+                if etype == "function_call":
+                    tool_calls += 1
+                    key = str(
+                        provider.get("messageId")
+                        or obj.get("id")
+                        or f"__line{line_idx}"
+                    )
+                    round_tools[key] = round_tools.get(key, 0) + 1
+                    if key not in seen_rounds:
+                        # 极端情况下该 step 只落了 function_call：仍算一个 assistant 轮。
+                        seen_rounds.add(key)
+                        assistant_rounds += 1
+                    if key not in round_usage:
+                        numbers = self._usage_numbers(obj)
+                        if numbers is not None:
+                            round_usage[key] = numbers
+
+        plain_rounds = sum(
+            1 for key in seen_rounds if round_tools.get(key, 0) == 0
+        )
+        input_tk = sum(v[0] for v in round_usage.values())
+        output_tk = sum(v[1] for v in round_usage.values())
+        reasoning_tk = sum(v[2] for v in round_usage.values())
+        return {
+            "tool_calls": tool_calls,
+            "plain_rounds": plain_rounds,
+            "assistant_rounds": assistant_rounds,
+            "input_tokens": input_tk,
+            "output_tokens": output_tk,
+            "reasoning_tokens": reasoning_tk,
+            "total_tokens": input_tk + output_tk + reasoning_tk,
+        }
+
+    def extract_eval_traj_verdict(self, path: Optional[Path]) -> Tuple[bool, Optional[float]]:
+        """从 evaluator 的 assistant output_text 里取首轮裁决。
+
+        CodeBuddy 的 assistant 行是顶层 ``role=assistant``，不是 claude/openclaw
+        的 ``message.role``，基类 jsonl 解析器识别不到，这里单独实现。
+        """
+        if not path or not os.path.isfile(path):
+            return False, None
+        rounds: Dict[str, str] = {}
+        order: List[str] = []
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line_idx, line in enumerate(f):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("type") != "message" or obj.get("role") != "assistant":
+                    continue
+                provider = obj.get("providerData") or {}
+                if provider.get("error") or provider.get("skipRun"):
+                    continue
+                key = str(
+                    provider.get("messageId")
+                    or obj.get("id")
+                    or f"__line{line_idx}"
+                )
+                content = obj.get("content")
+                text = "\n".join(
+                    block.get("text", "")
+                    for block in content
+                    if isinstance(block, dict)
+                    and block.get("type") in ("output_text", "text")
+                ) if isinstance(content, list) else (content if isinstance(content, str) else "")
+                if key not in rounds:
+                    rounds[key] = text
+                    order.append(key)
+                else:
+                    rounds[key] += "\n" + text
+        return _first_verdict_round([rounds[k] for k in order])
+
+
+class DshAdapter(HarnessAdapter):
+    """DeepSeek Harness (DSH) 0.3.x 会话事件流适配器。
+
+    沙箱落盘(实测 ``hive_debugs/task_003efe7c993e``、``task_0042012248d7``)::
+
+        ~/.dsh/sessions/<encoded-cwd>/<agent>-<session_name>/session.v4.jsonl.zstd
+
+    * ``<encoded-cwd>`` 是**会话 workspace 的编码路径**, 不是 agent 名::
+
+          /home/ma-user/.dsh/workspace/.sessions/query1_<run_id>
+        → ``--home-ma-user-.dsh-workspace-.sessions-query1_<run_id>--``
+
+      所以 main / evaluator 是靠 workspace 名区分(``workspace`` vs
+      ``workspace-evaluator``), 旧实现的 ``~/.dsh/sessions/<agent>/`` 目录
+      在本版本根本不存在 —— 这正是之前 DSH 任务全部 statistics 为 0 的原因。
+    * 事件文件按 SDK 版本两代: 0.3.x = ``session.v4.jsonl.zstd``(zstd),
+      0.1.x = ``session.jsonl.zstd`` / ``session.jsonl``。同目录的
+      ``session.lock`` 不是数据文件。
+    * 事件形态(逐行 JSON, 顶层 ``type``):
+        - ``session``            : 会话头, 带 ``id`` / ``cwd`` / ``createdAt``
+        - ``assistant/message``  : 一整轮模型回复, ``data.message.content`` 是部件数组,
+                                   ``type=="text"`` / ``"reasoning"`` / ``"tool-call"``;
+                                   token 用量在 ``data.usage``
+                                   (``inputTokens`` / ``outputTokens`` /
+                                   ``cacheReadTokens`` / ``totalTokens``)
+        - ``tool/call``          : 工具发起(``data.name`` / ``arguments`` / ``callId``)
+        - ``tool/result``        : 工具结果(``data.message`` 为 role=tool 消息)
+        - ``step/start``|``step/end``|``turn/start``|``turn/end`` : 轮次边界
+        - ``llm/retry``          : 传输层重试(不是一轮回复, 不计数)
+        - ``deliverables/presented`` : agent 声明的交付物清单
+    """
+
+    name = "dsh"
+
+    # 会话事件文件名: 新版优先(zstd), 再退旧版未压缩
+    _SESSION_FILE_NAMES = ("session.v4.jsonl.zstd", "session.jsonl.zstd", "session.v4.jsonl", "session.jsonl")
+
+    def _sessions_root(self) -> Path:
+        """DSH 会话根; 允许 ``DSH_HOME`` 覆盖(与 dsh_client.resolve_dsh_home 同口径)。"""
+        home = Path(os.environ.get("DSH_HOME") or "~/.dsh").expanduser()
+        return home / "sessions"
+
+    # -- 路径/归属 ---------------------------------------------------------
+
+    @staticmethod
+    def _is_session_file(path: Path) -> bool:
+        if path.name in DshAdapter._SESSION_FILE_NAMES:
+            return True
+        # 兼容未来 vN: session.v<N>.jsonl[.zstd] / session.jsonl[.zstd]
+        return bool(re.fullmatch(r"session(\.v\d+)?\.jsonl(\.zstd|\.zst)?", path.name))
+
+    @staticmethod
+    def _workspace_leaf(agent_name: str) -> str:
+        """agent 的 workspace 目录名: main → ``workspace``, 其他 → ``workspace-<agent>``。
+
+        与 dsh_client.DshWorkspaceManager.get_agent_workspace 的命名完全一致。
+        """
+        return "workspace" if agent_name == "main" else f"workspace-{agent_name}"
+
+    @staticmethod
+    def _session_leaf(session_name: str) -> str:
+        """会话 workspace 名: ``.sessions/<session_name>``(query1_<run_id> / eval_eval1_<run_id>)。"""
+        return f".sessions/{session_name}"
+
+    @staticmethod
+    def _match_cwd(cwd: Optional[str], agent_name: str) -> bool:
+        """会话 ``cwd`` 是否属于该 agent。
+
+        cwd 形如 ``<DSH_HOME>/<workspace-leaf>/.sessions/<session_name>``;
+        编码目录名里 ``.`` 被替换成 ``-``, 解码不可靠, 所以优先用事件头里的
+        ``cwd`` 原值判断(旧版本没有 cwd 时退回编码名启发式)。
+        """
+        if not cwd:
+            return False
+        parts = Path(cwd).parts
+        return DshAdapter._workspace_leaf(agent_name) in parts
+
+    @staticmethod
+    def _match_encoded_dir(encoded: str, agent_name: str) -> bool:
+        """无 cwd 时按编码目录名判断归属。
+
+        编码规则: 非 ``[A-Za-z0-9_-]`` 一律替换成 ``-``, 首尾各补 ``--``。
+        于是 ``<home>/.dsh/workspace/.sessions/q`` →
+        ``--home-ma-user-.dsh-workspace-.sessions-q--``; 判断时把
+        workspace 叶子名连同两侧 ``-`` 一起匹配, 避免 ``workspace`` 命中
+        ``workspace-evaluator``。
+        """
+        leaf = DshAdapter._workspace_leaf(agent_name)
+        if agent_name == "main":
+            # main 的叶子名是 workspace 的**前缀**, 必须排除 workspace-<其他 agent>
+            return f"-{leaf}-.sessions-" in encoded
+        return f"-{leaf}-.sessions-" in encoded
+
+    def _session_candidates(self, agent_name: str) -> List[Tuple[Path, str]]:
+        """收集该 agent 的全部候选会话: ``[(session_file, session_id)]``。"""
+        root = self._sessions_root()
+        if not root.is_dir():
+            return []
+        found: List[Tuple[Path, str]] = []
+        for encoded_dir in root.iterdir():
+            if not encoded_dir.is_dir():
+                continue
+            for leaf in encoded_dir.iterdir():
+                if not leaf.is_dir():
+                    continue
+                for name in self._SESSION_FILE_NAMES:
+                    path = leaf / name
+                    if path.is_file():
+                        found.append((path, leaf.name))
+                        break
+                else:
+                    for path in leaf.iterdir():
+                        if path.is_file() and self._is_session_file(path):
+                            found.append((path, leaf.name))
+                            break
+        if not found:
+            return []
+
+        # 归属判定: 读会话头的 cwd(只解压一次头部压力大, 这里按需读首个 session 事件);
+        # 读不到 cwd 时退回编码目录名启发式。
+        by_agent: List[Tuple[Path, str]] = []
+        for path, sid in found:
+            header = self._session_header(path)
+            if header.get("cwd"):
+                if self._match_cwd(header.get("cwd"), agent_name):
+                    by_agent.append((path, sid))
+            elif self._match_encoded_dir(path.parent.parent.name, agent_name):
+                by_agent.append((path, sid))
+        return by_agent
+
+    @staticmethod
+    def _session_header(path: Path) -> Dict[str, Any]:
+        """读 ``session`` 头事件(只解析事件流里的第一条 session 行)。"""
+        for event in _read_dsh_events(path):
+            if event.get("type") == "session":
+                return event
+        return {}
+
+    @staticmethod
+    def _run_start_ms(path: Path) -> int:
+        """会话开始时间(ms): 优先 session.createdAt, 其次文件名里的 ``<run_id>``。
+
+        run_id 形如 ``20261230T115609``(executor 的 _RUN_ID), 目录名是
+        ``<session_name>_<run_id>``; 同一 agent 多次执行时取最新那次。
+        """
+        header = DshAdapter._session_header(path)
+        created = header.get("createdAt")
+        if isinstance(created, (int, float)) and created > 0:
+            return int(created)
+        m = re.search(r"_(\d{8}T\d{6})$", path.parent.name)
+        if m:
+            try:
+                from datetime import datetime
+                return int(datetime.strptime(m.group(1), "%Y%m%dT%H%M%S").timestamp() * 1000)
+            except ValueError:
+                pass
+        try:
+            return int(path.stat().st_mtime * 1000)
+        except OSError:
+            return 0
+
+    def find_trajectory(self, agent_name: str) -> Optional[Path]:
+        """返回该 agent **最近一次**运行的会话事件文件。
+
+        一个 task 内可能有多次执行(重试/build 后再跑), 取 ``createdAt`` 最新者;
+        同时间戳时按路径名排序取最大, 保证结果稳定。
+        """
+        cands = self._session_candidates(agent_name)
+        if not cands:
+            return None
+        return max(cands, key=lambda item: (self._run_start_ms(item[0]), str(item[0])))[0]
+
+    def find_eval_traj(self) -> Optional[Path]:
+        """evaluator 会话: 与主 agent 同一套布局, 只是 workspace 是 workspace-evaluator。"""
+        return self.find_trajectory(evaluator_agent)
+
+    # -- 指标 -------------------------------------------------------------
+
+    def analyze(self, path: Path, agent_name: str) -> Dict[str, int]:
+        """统计主 agent 的 DSH 会话事件流。
+
+        口径与其它 harness 对齐:
+          tool_calls       : ``assistant/message`` 里 ``type=="tool-call"`` 部件总数
+                             (与 ``tool/call`` 事件数实测一致; 用消息侧统计,
+                              被中断未落 tool/result 的调用也能计到)
+          plain_rounds     : 不带任何 tool-call 部件的 ``assistant/message`` 数
+                             ---- 注意 DSH 全流程通常只有**最后一条**纯文本交付轮,
+                             中间轮次都带工具(或只有 reasoning 部件)。
+                             这与 L1 门槛 "≥3 工具调用 且 有纯文本轮" 一致。
+          assistant_rounds : ``assistant/message`` 事件数
+          *_tokens         : ``data.usage`` 逐条累加。DSH 的 ``totalTokens``
+                             == ``inputTokens + cacheReadTokens + outputTokens``
+                             (实测 task_003efe7c993e: 89958+194432+7471=291861),
+                             故 ``input_tokens`` 保持 ``inputTokens`` 原值(不含缓存),
+                             ``cache_read_tokens`` 单列, ``total`` 三者相加;
+                             reasoning 计入 output, 不另加。
         """
         zero = {
             "tool_calls": 0, "plain_rounds": 0, "assistant_rounds": 0,
             "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
+            "total_tokens": 0,
         }
         events = _read_dsh_events(path)
         if not events:
-            return dict(zero, total_tokens=0)
+            return dict(zero)
 
         tool_calls = plain_rounds = assistant_rounds = 0
-        input_tk = output_tk = 0
-        for obj in events:
-            if obj.get("type") != "assistant/message":
+        input_tk = output_tk = cache_read_tk = 0
+        for event in events:
+            if event.get("type") != "assistant/message":
                 continue
-            data = obj.get("data") or {}
+            data = event.get("data") or {}
             msg = data.get("message") or {}
             if msg.get("role") != "assistant":
                 continue
             assistant_rounds += 1
-            # token 用量: data.usage (inputTokens/outputTokens/cacheWriteTokens)
             usage = data.get("usage")
+            if not isinstance(usage, dict):
+                # 个别版本把 usage 挂在 message 上
+                usage = msg.get("usage")
             if isinstance(usage, dict):
                 input_tk += usage.get("inputTokens") or 0
                 output_tk += usage.get("outputTokens") or 0
-            # 工具调用: content 部件 type=="tool-call"
-            content = msg.get("content")
-            n_tc = 0
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "tool-call":
-                        n_tc += 1
+                cache_read_tk += usage.get("cacheReadTokens") or 0
+            parts = _dsh_message_parts(msg)
+            n_tc = sum(1 for part in parts if part.get("type") == "tool-call")
             tool_calls += n_tc
             if n_tc == 0:
                 plain_rounds += 1
@@ -635,40 +1102,49 @@ class DshAdapter(HarnessAdapter):
             "input_tokens": input_tk,
             "output_tokens": output_tk,
             "reasoning_tokens": 0,
-            "total_tokens": input_tk + output_tk,
+            "cache_read_tokens": cache_read_tk,
+            "total_tokens": input_tk + cache_read_tk + output_tk,
         }
 
-    def extract_eval_traj_verdict(self, path: Optional[Path]) -> Tuple[bool, Optional[float]]:
-        """从 DSH evaluator 压缩轨迹兜底解析「首轮」裁决。
+    # -- evaluator 裁决 ---------------------------------------------------
 
-        DSH evaluator 轨迹同样是 zstd 事件流; 裁决 JSON 藏在 assistant/message 的
-        text 部件里, 复用首轮 (rubric_checks+inclination) 判定。
+    @staticmethod
+    def _assistant_texts(events: List[Dict[str, Any]]) -> List[str]:
+        """按轮取 assistant 的纯文本部件(reasoning 不算裁决文本)。"""
+        texts: List[str] = []
+        for event in events:
+            if event.get("type") != "assistant/message":
+                continue
+            msg = (event.get("data") or {}).get("message") or {}
+            if msg.get("role") != "assistant":
+                continue
+            texts.append(
+                "\n".join(
+                    part.get("text") or ""
+                    for part in _dsh_message_parts(msg)
+                    if part.get("type") == "text"
+                )
+            )
+        return texts
+
+    def extract_eval_traj_verdict(self, path: Optional[Path]) -> Tuple[bool, Optional[float]]:
+        """从 DSH evaluator 轨迹解析「首轮」裁决。
+
+        DSH 的 evaluator 在最后一个 step 里一次性输出裁决 JSON(前面几个 step
+        都是 reasoning + 工具核验), 因此按轮取首条同时含 ``rubric_checks`` 与
+        ``inclination`` 的文本即可; 无 rubric 的任务只有 ``inclination``, 此时退回
+        ``_extract_completion_from_eval_text`` 的围栏 JSON 解析。
         """
+        if not path or not path.is_file():
+            return False, None
         events = _read_dsh_events(path)
         if not events:
             return False, None
-        round_texts: List[str] = []
-        for obj in events:
-            if obj.get("type") != "assistant/message":
-                continue
-            data = obj.get("data") or {}
-            msg = data.get("message") or {}
-            if msg.get("role") != "assistant":
-                continue
-            content = msg.get("content")
-            if isinstance(content, list):
-                txt = "\n".join(
-                    p.get("text", "") for p in content
-                    if isinstance(p, dict) and p.get("type") == "text"
-                )
-            elif isinstance(content, str):
-                txt = content
-            else:
-                txt = ""
-            round_texts.append(txt)
-        return _first_verdict_round(round_texts)
-
-
+        texts = self._assistant_texts(events)
+        has_verdict, score = _first_verdict_round(texts)
+        if has_verdict:
+            return has_verdict, score
+        return _extract_completion_from_eval_text(texts)
 def _extract_completion_from_eval_text(texts: List[str]) -> Tuple[bool, Optional[float]]:
     """从 evaluator 的若干文本部件里取「首轮裁决」的 completion。
 
@@ -1906,11 +2382,13 @@ HARNESS_ADAPTER_CLASSES: Dict[str, type] = {
     "openclaw-tui": OpenclawAdapter,
     "hermes": HermesAdapter,
     "claude-code": ClaudeCodeAdapter,
+    "codebuddy": CodebuddyAdapter,
     "dsh": DshAdapter,
     "opencode": OpencodeAdapter,
     "pi": PiAdapter,
     "grok": GrokAdapter,
     "openjiuwen": OpenjiuwenAdapter,
+    "jiuwenswarm": JiuwenSwarmAdapter,
     "jiuwenswarm-dev": JiuwenSwarmAdapter,
     "jiuwenswarm-dev-stable": JiuwenSwarmAdapter,
     "jiuwenswarm-xiaoyi": JiuwenSwarmXiaoyiAdapter,

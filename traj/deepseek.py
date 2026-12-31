@@ -112,18 +112,35 @@ def deepseek_events_to_actf(events: list[dict[str, Any]]) -> dict[str, Any]:
             )
         message = data if kind == "user/message" else data["message"]
         if kind == "tool/result":
-            for block in message["content"]:
-                call_id = block.get("toolCallId")
-                if (
-                    block.get("type") != "tool-result"
-                    or call_id not in calls
-                    or call_id in results
-                ):
-                    raise ValueError("DeepSeek tool result has no unique matching call")
-                results.add(call_id)
-                result = tool_result(call_id, calls[call_id], _tool_result_content(block["content"], images),
-                                     block.get("isError", False))
-                rows.append({"type": "message", "timestamp": timestamp, "message": result})
+            # tool/result 的 message 有两种形态:
+            #   A) 旧 SDK: content 里是 [{"type":"tool-result","toolCallId":...,"content":[...]}]
+            #   B) DSH 0.3.x: 消息本身 role=="tool", 顶层带 toolCallId, content 直接是
+            #      [{"type":"text",...}](见 hive_debugs/task_003efe7c993e)。
+            # 只按 A 解析会把 B 逐块判成"无匹配调用", 整条轨迹转换失败。
+            blocks = message.get("content") or []
+            wrapped = [
+                block for block in blocks
+                if isinstance(block, dict) and block.get("type") == "tool-result"
+            ]
+            if wrapped:
+                for block in wrapped:
+                    call_id = block.get("toolCallId")
+                    if call_id not in calls or call_id in results:
+                        raise ValueError("DeepSeek tool result has no unique matching call")
+                    results.add(call_id)
+                    result = tool_result(call_id, calls[call_id],
+                                         _tool_result_content(block["content"], images),
+                                         block.get("isError", False))
+                    rows.append({"type": "message", "timestamp": timestamp, "message": result})
+                continue
+            call_id = message.get("toolCallId")
+            if call_id not in calls or call_id in results:
+                raise ValueError("DeepSeek tool result has no unique matching call")
+            results.add(call_id)
+            result = tool_result(call_id, calls[call_id],
+                                 _tool_result_content(blocks, images),
+                                 message.get("isError", False))
+            rows.append({"type": "message", "timestamp": timestamp, "message": result})
             continue
         content = []
         for block in message["content"]:
