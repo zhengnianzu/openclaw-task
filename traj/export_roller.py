@@ -1009,9 +1009,21 @@ def _sessions(stats: dict, task: Path, codex_children=None):
             else:
                 print("[roller] Codex 无法唯一定位父会话，跳过该子线程", file=sys.stderr)
         elif len(queries) > 1 and kind == "dsh":
-            if len(path.parents) > 3 and path.parents[2].name in queries:
-                paths.update(p for p in path.parents[3].glob("*/*/*/session.jsonl.zstd")
-                             if p.parents[2].name in queries and not p.is_symlink())
+            # 布局: <sessions>/<encoded-cwd>/<agent>-<session_name>/session.v4.jsonl.zstd
+            # 会话名在叶子目录里(agent-<session_name>), 路径上没有 <agent>/<session_name>/ 两层。
+            agent_name = agent.get("agent") or ""
+            root = next((p for p in path.parents if p.name == "sessions"), None)
+            if root is not None:
+                for p in root.glob("*/*/session*.jsonl.zst*"):
+                    leaf = p.parent.name
+                    session = (
+                        leaf[len(agent_name) + 1:]
+                        if agent_name and leaf.startswith(agent_name + "-") else leaf
+                    )
+                    if p.is_symlink():
+                        continue
+                    if session in queries or any(session.startswith(q + "_") for q in queries):
+                        paths.add(p)
         elif len(queries) > 1:
             if kind == "taichu" and path.parent.name == "session-transcripts":
                 candidates = path.parents[3].glob("*_workspace/.taichu/session-transcripts/*.jsonl")
@@ -1042,7 +1054,7 @@ def _sessions(stats: dict, task: Path, codex_children=None):
                 with candidate.open("rb") as stream:
                     sid = json.loads(stream.readline())["id"]
             elif kind == "dsh" and len(paths) > 1:
-                # 不同会话的文件名都叫 session.jsonl.zstd，不能用文件名区分样本目录。
+                # 同名文件 session.v4.jsonl.zstd 无法区分样本目录, 用叶子目录 <agent>-<session>。
                 sid = candidate.parent.name
             yield candidate, sid
 

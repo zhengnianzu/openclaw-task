@@ -117,7 +117,13 @@ credentials，权限必须走 runtime 环境变量。
   `base_dir-<agent>`），`.agents/skills/` 存技能。
 - 每个 session 独立 cwd：模板下的 `.sessions/<session_name>`，首次执行时从模板拷贝一份，
   避免多 session 互相污染。
-- 官方 JSONL 会话写入 `~/.dsh/sessions/<agent>/<session_name>`。
+- 官方 JSONL 会话写入 `~/.dsh/sessions/<encoded-cwd>/<agent>-<session_name>/session.v4.jsonl.zstd`
+  （zstd 压缩，逐行事件）。`<encoded-cwd>` 是**会话 cwd 的编码路径**而非 agent 名，例如
+  `/home/ma-user/.dsh/workspace/.sessions/query1_<run_id>`
+  → `--home-ma-user-.dsh-workspace-.sessions-query1_<run_id>--`；因此 main / evaluator
+  靠 `workspace` vs `workspace-evaluator` 区分。旧版 0.1.x 为
+  `session.jsonl.zstd` / 未压缩 `session.jsonl`，适配器两种都认
+  （`scripts/harness_adapter.py::DshAdapter`）。
 - `system_prompt` 通过 `DSH_SYSTEM_PROMPT` 环境变量进入 cordis 里的 `agent-core.persona`。
 - Evaluator 读取实际 session 目录，不读模板。
 
